@@ -1,0 +1,150 @@
+// Splits SQL into statements the way psql does, and tells what a statement may do.
+
+export interface Statement {
+  /** From its first word to its end, without the `;`. */
+  text: string;
+  /** Where `text` starts in the whole SQL. */
+  start: number;
+  /** Its unquoted words in upper case, without what is in strings and comments. */
+  words: string[];
+}
+
+const TOKEN =
+  /--[^\n]*|\/\*|'[^']*(?:''[^']*)*'?|"[^"]*(?:""[^"]*)*"?|\$(?:[A-Za-z_\u0080-\uffff][\w\u0080-\uffff]*)?\$|[A-Za-z_\u0080-\uffff][\w$\u0080-\uffff]*|\d[\w.]*|\$\d+|\s+|[^]/y;
+const ESCAPE_STRING = /'[^'\\]*(?:(?:\\[^]|'')[^'\\]*)*'?/y;
+const COMMENT_EDGE = /\/\*|\*\//g;
+
+/** The end of the block comment that starts at `at`; they nest in PostgreSQL. */
+function commentEnd(sql: string, at: number): number {
+  let depth = 0;
+  COMMENT_EDGE.lastIndex = at;
+  for (let edge = COMMENT_EDGE.exec(sql); edge; edge = COMMENT_EDGE.exec(sql)) {
+    depth += edge[0] === "/*" ? 1 : -1;
+    if (depth === 0) return COMMENT_EDGE.lastIndex;
+  }
+  return sql.length;
+}
+
+export interface Token {
+  /** `name` is a word in quotes; `mark` is any other character or number. */
+  kind: "word" | "name" | "string" | "comment" | "mark";
+  text: string;
+  start: number;
+  end: number;
+}
+
+/** All but the white space. */
+export function* tokens(sql: string): Generator<Token> {
+  let at = 0;
+  while (at < sql.length) {
+    TOKEN.lastIndex = at;
+    const text = TOKEN.exec(sql)![0];
+    const start = at;
+    at += text.length;
+    if (/^\s/.test(text)) continue;
+    let kind: Token["kind"] = "mark";
+    if (text.startsWith("--")) kind = "comment";
+    else if (text === "/*") {
+      kind = "comment";
+      at = commentEnd(sql, start);
+    } else if (text[0] === "'") kind = "string";
+    else if (text[0] === '"') kind = "name";
+    else if (text.length > 1 && text.startsWith("$") && text.endsWith("$")) {
+      kind = "string";
+      const close = sql.indexOf(text, at);
+      at = close < 0 ? sql.length : close + text.length;
+    } else if (/^[A-Za-z_\u0080-\uffff]/.test(text)) {
+      kind = "word";
+      if (/^e$/i.test(text) && sql[at] === "'") {
+        kind = "string";
+        ESCAPE_STRING.lastIndex = at;
+        at += ESCAPE_STRING.exec(sql)![0].length;
+      }
+    }
+    yield { kind, text: sql.slice(start, at), start, end: at };
+  }
+}
+
+export function splitSql(sql: string): Statement[] {
+  const found: Statement[] = [];
+  let start = -1;
+  let end = 0;
+  let words: string[] = [];
+  let parens = 0;
+  // Inside `BEGIN ATOMIC ... END` of a function, a `;` doesn't end the statement.
+  let blocks = 0;
+
+  const finish = () => {
+    if (start >= 0) found.push({ text: sql.slice(start, end), start, words });
+    start = -1;
+    words = [];
+    parens = 0;
+    blocks = 0;
+  };
+
+  for (const token of tokens(sql)) {
+    if (token.kind === "comment") continue;
+    if (token.text === ";" && parens === 0 && blocks === 0) {
+      finish();
+      continue;
+    }
+    if (start < 0) start = token.start;
+    end = token.end;
+    if (token.text === "(") parens += 1;
+    else if (token.text === ")") parens = Math.max(0, parens - 1);
+    else if (token.kind === "word") {
+      const word = token.text.toUpperCase();
+      words.push(word);
+      if (words[0] === "CREATE" && words.slice(1, 5).some((one) => one === "FUNCTION" || one === "PROCEDURE")) {
+        if (word === "BEGIN" || (word === "CASE" && blocks > 0)) blocks += 1;
+        else if (word === "END" && blocks > 0) blocks -= 1;
+      }
+    }
+  }
+  finish();
+  return found;
+}
+
+/** The statement the cursor is in or right behind; between two, the one on the cursor's line or else the next. */
+export function statementAt(statements: Statement[], sql: string, cursor: number): Statement | undefined {
+  const next = statements.findIndex((one) => one.start > cursor);
+  const before = statements[next < 0 ? statements.length - 1 : next - 1];
+  if (!before || next < 0) return before ?? statements[next];
+  const end = before.start + before.text.length;
+  return cursor > end && sql.slice(end, cursor).includes("\n") ? statements[next] : before;
+}
+
+const WRITES = ["INSERT", "UPDATE", "DELETE", "MERGE"];
+
+/**
+ * Whether its rows can be read a page at a time. That keeps the statement open on the server, so what it changes would
+ * not be saved until the end: only for those that just read.
+ */
+export function onlyReads({ words }: Statement): boolean {
+  if (!["SELECT", "WITH", "VALUES", "TABLE", "SHOW"].includes(words[0])) return false;
+  return !words.some((word) => WRITES.includes(word) || word === "INTO");
+}
+
+/** What to ask the user about before running: all rows of a table are changed, or something is dropped. */
+export function danger({ words }: Statement): "all-rows" | "drop" | null {
+  if (words[0] === "EXPLAIN" && !words.includes("ANALYZE") && !words.includes("ANALYSE")) return null;
+  if (words[0] === "DROP" || words[0] === "TRUNCATE" || (words[0] === "ALTER" && words.includes("DROP"))) return "drop";
+  if (!["UPDATE", "DELETE", "WITH", "EXPLAIN"].includes(words[0]) || words.includes("WHERE")) return null;
+  const changes = words.some(
+    // Not `FOR UPDATE`, `FOR NO KEY UPDATE` and `ON CONFLICT DO UPDATE`.
+    (word, i) => word === "DELETE" || (word === "UPDATE" && !["FOR", "KEY", "DO"].includes(words[i - 1])),
+  );
+  return changes ? "all-rows" : null;
+}
+
+const TRANSACTION = ["BEGIN", "START", "COMMIT", "END", "ROLLBACK", "ABORT", "SAVEPOINT", "RELEASE", "PREPARE"];
+
+export function controlsTransaction({ words }: Statement): boolean {
+  if (words[0] === "PREPARE") return words[1] === "TRANSACTION";
+  return TRANSACTION.includes(words[0]) || (words[0] === "SET" && words.includes("TRANSACTION"));
+}
+
+/** Whether a password may be written in it. Such SQL is not kept, since storage isn't encrypted. */
+export const mayHoldPassword = (sql: string): boolean => /\bpassword\b\s*'|\bpassword\s*=|\bidentified\s+by\b/i.test(sql);
+
+export const quoteName = (name: string): string => `"${name.replaceAll('"', '""')}"`;

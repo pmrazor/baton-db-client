@@ -1,0 +1,21 @@
+{
+  "name": "baton-db-client",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "build": "esbuild src/main.ts --bundle --format=iife --target=es2023 --charset=utf8 --legal-comments=inline --outfile=extension/main.js",
+    "watch": "npm run build -- --watch",
+    "check": "tsc",
+    "release": "npm run check && npm test && npm run build && node scripts/release.mjs",
+    "test": "node --test test/unit.test.ts",
+    "test:db": "sh scripts/test-db.sh"
+  },
+  "devDependencies": {
+    "@types/node": "26.6.12",
+    "esbuild": "0.28.2",
+    "typescript": "7.1.2"
+  },
+  "dependencies": {
+    "@noble/hashes": "2.5.1"
+  }
+}

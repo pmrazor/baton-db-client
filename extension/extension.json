@@ -1,0 +1,39 @@
+{
+  "id": "db-client",
+  "name": "DB Client",
+  "version": "0.1.0",
+  "description": "Connects to PostgreSQL: browse and edit tables, run SQL, and keep queries.",
+  "publisher": "baton",
+  "license": "MIT",
+  "author": "Baton",
+  "homepage": "https://github.com/Baton-IDE/extensions",
+  "baton": "0.3.6",
+  "contributes": {
+    "code": {
+      "api": 1,
+      "main": "main.js",
+      "permissions": {
+        "socket": ["localhost:5432", "ask"],
+        "secrets": true,
+        "secrets.read": true
+      }
+    },
+    "views": [
+      { "id": "connections", "title": "Databases", "icon": "hard-drive" },
+      { "id": "connection", "title": "Connection", "icon": "plug", "place": "tab" },
+      { "id": "query", "title": "Query", "icon": "square-terminal", "place": "tab" },
+      { "id": "table", "title": "Table", "icon": "rows-2", "place": "tab" },
+      { "id": "record", "title": "Edit row", "icon": "pencil", "place": "tab" },
+      { "id": "row", "title": "Row", "icon": "rows-2", "place": "tab" }
+    ],
+    "commands": [
+      { "id": "newQuery", "title": "DB Client: New query" },
+      { "id": "findTable", "title": "DB Client: Find a table" },
+      { "id": "addConnection", "title": "DB Client: Add a connection" }
+    ],
+    "settings": [
+      { "id": "pageSize", "title": "Rows to load at a time", "type": "number", "default": 500, "min": 50, "max": 5000 },
+      { "id": "confirm", "title": "Ask before risky SQL", "description": "DROP and TRUNCATE, and UPDATE or DELETE without WHERE.", "type": "boolean", "default": true }
+    ]
+  }
+}

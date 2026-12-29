@@ -1,0 +1,5 @@
+node_modules/
+# Built from src.
+extension/main.js
+.DS_Store
+.baton/
