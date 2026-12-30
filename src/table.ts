@@ -1,13 +1,14 @@
 // The tab of one table: its rows with a filter, its structure, and the tab where a row is changed.
 
 import { MAX_COLUMNS, tableBody } from "./cells.ts";
-import { type Change, condition, deleteSql, insertSql, keyCondition, OPERATORS, type Operator, tableName, typedValue, updateSql } from "./edit.ts";
+import { type Dialect, dialectOf, tableName } from "./dialect.ts";
+import { type Client, DbError, type Field, type Value } from "./driver.ts";
+import { type Change, condition, deleteSql, insertSql, type KeyPart, keyCondition, OPERATORS, type Operator, typedValue, updateSql } from "./edit.ts";
+import { openExport } from "./export.ts";
 import { t } from "./i18n.ts";
-import { type Field, type Pg, PgError, type Value } from "./pg.ts";
 import { openSql } from "./query.ts";
 import { forgetRow, showRow } from "./row.ts";
 import { closeSession, isExposed, sessionOf } from "./sessions.ts";
-import { quoteName } from "./sql.ts";
 import { type Connection, ready } from "./store.ts";
 import { type Constraint, createSql, type FullColumn, keyOf, readStructure, type Structure } from "./structure.ts";
 import { connectionOf, errorText, selectOf, withPassword } from "./tree.ts";
@@ -18,6 +19,8 @@ interface Params {
   schema: string;
   name: string;
   structure?: boolean;
+  /** Shows only the rows where this SQL is true. Not kept with the tab. */
+  where?: string;
 }
 
 interface Filter {
@@ -98,11 +101,15 @@ function connectionFor(tab: Tab): Connection {
   return connection;
 }
 
+const dialectFor = (tab: Tab): Dialect => dialectOf(connectionFor(tab));
+/** The table's name as SQL. */
+const nameFor = (tab: Tab): string => tableName(dialectFor(tab), tab.schema, tab.name);
+
 const describe = (error: unknown): string =>
-  error instanceof PgError ? [`${error.code}: ${error.message}`, error.detail, error.hint].filter(Boolean).join(" · ") : errorText(error);
+  error instanceof DbError ? [`${error.code}: ${error.message}`, error.detail, error.hint].filter(Boolean).join(" · ") : errorText(error);
 
 /** Uses the connection of the tab. */
-const use = <T>(tab: Tab, work: (pg: Pg) => Promise<T>): Promise<T> => {
+const use = <T>(tab: Tab, work: (pg: Client) => Promise<T>): Promise<T> => {
   const connection = connectionFor(tab);
   tab.usedAt = Date.now();
   return withPassword(connection, () => sessionOf(`table/${tab.key}`, tab.connection).use(connection, tab.database, work));
@@ -112,20 +119,22 @@ const use = <T>(tab: Tab, work: (pg: Pg) => Promise<T>): Promise<T> => {
 
 const pageSize = (): number => Math.round(baton.settings.get("pageSize") ?? 500);
 
-function rowsSql(tab: Tab, about: Structure, limit: number, offset: number): string {
+function rowsSql(tab: Tab, about: Structure, limit: number | null, offset: number): string {
   const { column, operator, value, where, order, descending } = tab.filter;
+  const dialect = dialectFor(tab);
+  const quoteName = dialect.quoteName;
   const conditions: string[] = [];
-  if (column && (value !== "" || operator.startsWith("is "))) conditions.push(condition(column, operator, value));
+  if (column && (value !== "" || operator.startsWith("is "))) conditions.push(condition(dialect, column, operator, value));
   // On lines of its own, so that a comment in it ends.
   if (where.trim()) conditions.push(`(\n${where}\n)`);
   // By the key too, or rows could come twice or never on the next page.
   const sorted = [...(order ? [`${quoteName(order)}${descending ? " DESC" : ""}`] : []), ...keyOf(about).filter((one) => one.name !== order).map((one) => quoteName(one.name))];
   return [
     `SELECT ${about.columns.map((one) => quoteName(one.name)).join(", ") || "*"}`,
-    `FROM ${tableName(tab.schema, tab.name)}`,
+    `FROM ${nameFor(tab)}`,
     ...(conditions.length ? [`WHERE ${conditions.join("\n  AND ")}`] : []),
     ...(sorted.length ? [`ORDER BY ${sorted.join(", ")}`] : []),
-    `LIMIT ${limit}${offset ? ` OFFSET ${offset}` : ""}`,
+    ...(limit === null ? [] : [`LIMIT ${limit}${offset ? ` OFFSET ${offset}` : ""}`]),
   ].join("\n");
 }
 
@@ -236,6 +245,7 @@ function rowsBody(tab: Tab, connection: Connection, about: Structure): Body {
           menu: menus
             ? [
                 { label: t("Show whole values", "전체 값 보기"), command: "viewRow", args },
+                ...keyButtons(tab, about, row),
                 ...(editable
                   ? [
                       { label: t("Edit…", "수정…"), command: "editRow", args },
@@ -251,6 +261,43 @@ function rowsBody(tab: Tab, connection: Connection, about: Structure): Body {
     },
   };
 }
+
+/** Go to the rows that a row refers to with a foreign key, and to those that refer to it. */
+function keyButtons(tab: Tab, about: Structure, row: number): Button[] {
+  const values = tab.rows[row];
+  const label = (other: { schema: string; name: string }): string => (other.schema === tab.schema ? other.name : `${other.schema}.${other.name}`);
+  const valuesOf = (columns: string[]): Value[] | null => {
+    const found = columns.map((name) => values?.[about.columns.findIndex((one) => one.name === name)]);
+    return found.every((one) => typeof one === "string" && one.length <= 1_000) ? (found as Value[]) : null;
+  };
+  const buttons: Button[] = [];
+  for (const one of about.constraints.filter((one) => one.kind === "f" && one.table).slice(0, 10)) {
+    if (!valuesOf(one.columns)) continue;
+    const columns = one.columns.join(", ");
+    buttons.push({ icon: "arrow-right", label: t(`Go to ${label(one.table!)} (${columns})`, `${label(one.table!)}에서 보기 (${columns})`), command: "followKey", args: { tab: tab.key, row, key: one.name, incoming: false } });
+  }
+  for (const one of about.incoming.filter((one) => one.table).slice(0, 10)) {
+    if (!valuesOf(one.references)) continue;
+    buttons.push({ icon: "arrow-left", label: t(`Rows of ${label(one.table!)} that refer to it`, `이 행을 참조하는 ${label(one.table!)}의 행`), command: "followKey", args: { tab: tab.key, row, key: one.name, incoming: true } });
+  }
+  return buttons;
+}
+
+baton.commands.on("followKey", async ({ tab: key, row, key: name, incoming }) => {
+  const tab = tabOf(key);
+  const about = tab.about;
+  const one = about && (incoming ? about.incoming : about.constraints).find((each) => each.name === name && each.table);
+  const values = tab.rows[row];
+  if (!about || !one?.table || !values) throw new Error(t("Reload the table and try again.", "테이블을 새로고침한 뒤 다시 해 주세요."));
+  // A foreign key that refers to this table has its own columns there and ours in `references`.
+  const [here, there] = incoming ? [one.references, one.columns] : [one.columns, one.references];
+  const pairs = here.map((column, i): KeyPart => {
+    const at = about.columns.findIndex((each) => each.name === column);
+    return [there[i], values[at] ?? null, about.columns[at]?.binary];
+  });
+  if (pairs.some(([, value]) => value === null)) throw new Error(t("This row refers to nothing.", "이 행은 참조하는 값이 없어요."));
+  await openTable({ connection: tab.connection, database: tab.database, ...one.table, structure: false, where: keyCondition(dialectFor(tab), pairs) });
+});
 
 // ── Structure ────────────────────────────────────────────────────────────────────────────────────────────────────
 
@@ -329,23 +376,30 @@ baton.views.provide("table", async ({ key, params }) => {
         : { icon: "rows-2", label: t("Show rows", "데이터 보기"), command: "switchTable", args: { tab: key, mode: "rows" } },
       { icon: "plus", label: t("Add a row", "행 추가"), command: "addRow", args, disabled: loading || reason !== null },
       { icon: "square-terminal", label: t("Open as a query", "쿼리로 열기"), command: "tableToQuery", args, disabled: loading || !tab.about },
+      { icon: "download", label: t("Export the rows", "데이터 내보내기"), command: "exportTable", args, disabled: loading || !tab.about },
     ],
     banner: tab.error && tab.about ? { text: tab.error, tone: "danger" } : { text: text.join(" · ") },
     body,
   };
 });
 
-baton.commands.on("openTable", async (params: Params) => {
-  const { connection, database, schema, name, structure } = params;
+baton.commands.on("openTable", (params: Params) => openTable(params));
+
+async function openTable(params: Params): Promise<void> {
+  const { connection, database, schema, name, structure, where } = params;
   // One tab for each table. The names are at most 63 bytes each.
   const key = [connection, database, schema, name].map(encodeName).join("/");
   const old = tabs.get(key);
   const tab = old ?? makeTab(key, params);
   if (structure !== undefined || !old) tab.mode = structure ? "structure" : "rows";
+  const filtered = typeof where === "string" && tab.state !== "loading";
+  if (filtered) {
+    Object.assign(tab, { filter: { ...noFilter(), where }, version: tab.version + 1, rows: [] });
+  }
   await baton.views.open({ view: "table", key, title: name, params: { connection, database, schema, name, structure } });
-  if (tab.state === "new") load(tab).catch((error) => console.error(error));
+  if (tab.state === "new" || filtered) load(tab).catch((error) => console.error(error));
   else await refresh(tab);
-});
+}
 
 const encodeName = (name: string): string => name.replaceAll("~", "~0").replaceAll("/", "~1");
 
@@ -388,6 +442,33 @@ baton.commands.on("tableToQuery", async ({ tab: key }) => {
   if (tab.about) await openSql(tab.connection, tab.database, tab.name, `${rowsSql(tab, tab.about, pageSize(), 0)};\n`);
 });
 
+baton.commands.on("exportTable", async ({ tab: key }) => {
+  const tab = tabOf(key);
+  const about = tab.about;
+  if (!about) return;
+  // A connection of its own, so that the tab can go on loading and editing.
+  const session = `export/${key}`;
+  const filtered = tab.filter.where.trim() !== "" || (tab.filter.column !== "" && (tab.filter.value !== "" || tab.filter.operator.startsWith("is ")));
+  const sql = rowsSql(tab, about, null, 0);
+  await openExport(`t/${key}`, {
+    name: tab.name,
+    table: nameFor(tab),
+    dialect: dialectFor(tab),
+    note: filtered ? t("with the filter of the table", "테이블의 필터를 적용했어요") : null,
+    read: (take) => {
+      const connection = connectionFor(tab);
+      return withPassword(connection, () =>
+        sessionOf(session, tab.connection).use(connection, tab.database, async (pg) => {
+          let page = await pg.start(sql, 500);
+          while (take(pg.fields ?? [], page.rows, page.cut.size > 0) && page.more) page = await pg.fetch(1_000);
+        }),
+      );
+    },
+    stop: () => sessionOf(session, tab.connection).stop(),
+    done: () => closeSession(session),
+  });
+});
+
 baton.commands.on("writeSelect", ({ connection, database, schema, name }) => openSql(connection, database, name, selectOf(connection, schema, name)));
 
 baton.commands.on("viewRow", async ({ tab: key, row }) => {
@@ -406,10 +487,10 @@ export async function closeTable(key: string): Promise<void> {
 const refreshRecord = (key: string): Promise<void> => baton.views.refresh("record", key);
 
 /** The key of a row that is shown. */
-function rowKey(tab: Tab, about: Structure, row: number): [string, Value][] {
+function rowKey(tab: Tab, about: Structure, row: number): KeyPart[] {
   const values = tab.rows[row];
   if (!values) throw new Error(t("Reload the table and try again.", "테이블을 새로고침한 뒤 다시 해 주세요."));
-  return keyOf(about).map((one) => [one.name, values[about.columns.indexOf(one)]]);
+  return keyOf(about).map((one) => [one.name, values[about.columns.indexOf(one)], one.binary]);
 }
 
 /** The table, if its rows can be changed. */
@@ -434,10 +515,11 @@ baton.commands.on("addRow", async ({ tab: key }) => {
 baton.commands.on("editRow", async ({ tab: key, row }) => {
   const tab = tabOf(key);
   const about = editable(tab);
-  const where = keyCondition(rowKey(tab, about, row));
+  const dialect = dialectFor(tab);
+  const where = keyCondition(dialect, rowKey(tab, about, row));
   // Again from the server: the list may be old, and long values are cut in it.
   const page = await use(tab, async (pg) => {
-    const found = await pg.start(`SELECT ${about.columns.map((one) => quoteName(one.name)).join(", ")} FROM ${tableName(tab.schema, tab.name)} WHERE ${where}`, 2);
+    const found = await pg.start(`SELECT ${about.columns.map((one) => dialect.quoteName(one.name)).join(", ")} FROM ${nameFor(tab)} WHERE ${where}`, 2);
     await pg.finish();
     return found;
   });
@@ -446,7 +528,7 @@ baton.commands.on("editRow", async ({ tab: key, row }) => {
 });
 
 /** Whether the value of a column can be typed. */
-const canType = (record: Record_, column: FullColumn, i: number): boolean => !column.fixed && !record.cut.has(i) && (record.before?.[i]?.length ?? 0) <= MAX_EDIT;
+const canType = (record: Record_, column: FullColumn, i: number): boolean => !column.fixed && !column.binary && !record.cut.has(i) && (record.before?.[i]?.length ?? 0) <= MAX_EDIT;
 
 /** A view takes 100 inputs, and a column up to three: a row, its text and its NULL box. */
 const PER_PAGE = 30;
@@ -455,7 +537,11 @@ function columnField(record: Record_, column: FullColumn, i: number): Field_ {
   const value = record.before?.[i] ?? null;
   const label = `${column.name} · ${column.type}${column.key ? ` · ${t("key", "기본 키")}` : ""}`;
   if (!canType(record, column, i)) {
-    const why = column.fixed ? t("set by the server", "서버가 정하는 값이에요") : t("too long to edit here", "너무 길어서 여기서는 수정할 수 없어요");
+    const why = column.fixed
+      ? t("set by the server", "서버가 정하는 값이에요")
+      : column.binary
+        ? t("bytes can't be edited here", "바이너리 값은 여기서 수정할 수 없어요")
+        : t("too long to edit here", "너무 길어서 여기서는 수정할 수 없어요");
     return { type: "note", text: `${label}: ${value === null ? "" : `${value.slice(0, 100)} `}(${why})`, tone: "muted" };
   }
   const typed: string = record.typed[`v${i}`] ?? value ?? "";
@@ -526,7 +612,7 @@ async function changeOne(tab: Tab, sql: string): Promise<void> {
     await pg.run("BEGIN");
     try {
       await pg.run(sql);
-      const changed = Number(/ (\d+)$/.exec(pg.tag ?? "")?.[1] ?? 0);
+      const changed = pg.affected ?? 0;
       if (changed !== 1) {
         throw new Error(
           changed === 0
@@ -551,7 +637,7 @@ function changesOf(record: Record_, before: Value[]): Change[] {
   });
 }
 
-const keyOfRecord = (record: Record_, before: Value[]): [string, Value][] => keyOf(record.about).map((one) => [one.name, before[record.about.columns.indexOf(one)]]);
+const keyOfRecord = (record: Record_, before: Value[]): KeyPart[] => keyOf(record.about).map((one) => [one.name, before[record.about.columns.indexOf(one)], one.binary]);
 
 /** Shows the SQL and asks. */
 const agreed = (tab: Tab, title: string, sql: string, ok: string, danger: boolean, note = ""): Promise<boolean> =>
@@ -563,15 +649,16 @@ baton.commands.on("saveRow", async ({ tab: key }, { values }) => {
   editable(tab);
   Object.assign(record.typed, values);
   const { before, about } = record;
-  const table = tableName(tab.schema, tab.name);
+  const table = nameFor(tab);
+  const dialect = dialectFor(tab);
   let sql: string;
   if (before) {
     const changes = changesOf(record, before);
     if (!changes.length) return baton.ui.toast(t("Nothing was changed.", "바뀐 값이 없어요."));
-    sql = updateSql(table, changes, keyOfRecord(record, before));
+    sql = updateSql(dialect, table, changes, keyOfRecord(record, before));
   } else {
-    const given = about.columns.flatMap((column, i): [string, Value][] => (!column.fixed && record.typed[`v${i}`] ? [[column.name, record.typed[`v${i}`]]] : []));
-    sql = insertSql(table, given);
+    const given = about.columns.flatMap((column, i): [string, Value][] => (canType(record, column, i) && record.typed[`v${i}`] ? [[column.name, record.typed[`v${i}`]]] : []));
+    sql = insertSql(dialect, table, given);
   }
   record.saving = true;
   try {
@@ -595,10 +682,10 @@ baton.commands.on("saveRow", async ({ tab: key }, { values }) => {
   }
 });
 
-async function remove(tab: Tab, about: Structure, key: [string, Value][]): Promise<boolean> {
+async function remove(tab: Tab, about: Structure, key: KeyPart[]): Promise<boolean> {
   const cascades = about.incoming.filter((one) => one.cascades).map((one) => one.table?.name);
   const note = cascades.length ? `${t(`Rows of ${cascades.join(", ")} that refer to it are deleted too.`, `이 행을 참조하는 ${cascades.join(", ")}의 행도 함께 지워져요.`)}\n` : "";
-  const sql = deleteSql(tableName(tab.schema, tab.name), key);
+  const sql = deleteSql(dialectFor(tab), nameFor(tab), key);
   if (!(await agreed(tab, t(`Delete this row of ${tab.name}?`, `${tab.name}의 행을 삭제할까요?`), sql, t("Delete", "삭제"), true, note))) return false;
   await changeOne(tab, sql);
   await baton.ui.toast(t("Deleted.", "삭제했어요."), { tone: "ok" });

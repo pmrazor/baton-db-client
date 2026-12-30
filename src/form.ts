@@ -1,8 +1,9 @@
 // The tab where a connection is added or edited.
 
+import { dialectOf, dialects } from "./dialect.ts";
+import { DbError, type Kind } from "./driver.ts";
 import { t } from "./i18n.ts";
-import { Pg, PgError } from "./pg.ts";
-import { connectOptions, isExposed, isLocal, secretName } from "./sessions.ts";
+import { connect, isExposed, isLocal, secretName } from "./sessions.ts";
 import { type Connection, connections, newId, ready, save } from "./store.ts";
 import { askPassword, connectionOf, errorText, forget, refreshTree, withPassword } from "./tree.ts";
 
@@ -17,6 +18,7 @@ const forms = new Map<string, Form>();
 
 const empty = (id: string): Connection => ({
   id,
+  kind: "postgres",
   name: "",
   host: "localhost",
   port: 5432,
@@ -57,6 +59,8 @@ baton.views.provide("connection", async ({ key }) => {
   await ready;
   const { draft, version, testing, banner } = formOf(key);
   const args = { id: key };
+  const dialect = dialectOf(draft);
+  const mysql = dialect.kind === "mysql";
   return {
     title: connectionOf(key)?.name ?? t("New connection", "새 연결"),
     version,
@@ -64,7 +68,23 @@ baton.views.provide("connection", async ({ key }) => {
     body: {
       type: "form",
       fields: [
-        { type: "text", id: "url", label: t("Paste an address to fill in the rest (optional)", "주소를 붙여 넣어 한 번에 채우기 (선택)"), placeholder: "postgresql://user:password@host:5432/database" },
+        {
+          type: "select",
+          id: "kind",
+          label: t("Database", "데이터베이스 종류"),
+          value: dialect.kind,
+          options: [
+            { value: "postgres", label: "PostgreSQL" },
+            { value: "mysql", label: "MySQL · MariaDB" },
+          ],
+          change: { command: "connectionKind", args },
+        },
+        {
+          type: "text",
+          id: "url",
+          label: t("Paste an address to fill in the rest (optional)", "주소를 붙여 넣어 한 번에 채우기 (선택)"),
+          placeholder: mysql ? "mysql://user:password@host:3306/database" : "postgresql://user:password@host:5432/database",
+        },
         { type: "text", id: "name", label: t("Name", "이름"), value: draft.name, placeholder: t("My database", "내 데이터베이스") },
         {
           type: "row",
@@ -77,7 +97,7 @@ baton.views.provide("connection", async ({ key }) => {
           type: "row",
           fields: [
             { type: "text", id: "user", label: t("User", "사용자"), value: draft.user },
-            { type: "text", id: "database", label: t("Database", "데이터베이스"), value: draft.database },
+            { type: "text", id: "database", label: mysql ? t("Database (optional)", "데이터베이스 (선택)") : t("Database", "데이터베이스"), value: draft.database },
           ],
         },
         { type: "check", id: "readOnly", label: t("Read-only: the server refuses all changes", "읽기 전용: 서버가 모든 변경을 거절해요"), value: draft.readOnly },
@@ -89,6 +109,7 @@ baton.views.provide("connection", async ({ key }) => {
           options: [
             { value: "auto", label: t("Automatic: always, except on this computer", "자동: 이 컴퓨터의 서버만 빼고 항상") },
             { value: "on", label: t("Always", "항상") },
+            { value: "noverify", label: t("Always, without checking the certificate (self-signed)", "항상, 인증서 확인 없이 (자체 서명 인증서)") },
             { value: "off", label: t("Off", "끄기") },
           ],
         },
@@ -113,15 +134,24 @@ baton.views.provide("connection", async ({ key }) => {
   };
 });
 
-/** Reads `postgresql://user:password@host:port/database?sslmode=…` into the draft; gives the password. */
+/** Reads `postgresql://user:password@host:port/database?sslmode=…` or `mysql://…` into the draft; gives the password. */
 function readUrl(draft: Connection, text: string): string | null {
-  const url = /^postgres(ql)?:\/\//i.test(text.trim()) ? URL.parse(text.trim()) : null;
-  if (!url?.hostname) throw new Error(t("The address has to look like postgresql://user@host:5432/database.", "주소는 postgresql://user@host:5432/database 모양이어야 해요."));
-  draft.host = url.hostname;
-  draft.port = url.port ? Number(url.port) : 5432;
-  if (url.searchParams.get("sslmode") === "disable") draft.tls = isLocal(draft.host) ? "auto" : "off";
+  const scheme = /^(postgres(?:ql)?|mysql|mariadb):\/\//i.exec(text.trim())?.[1].toLowerCase();
+  const url = scheme ? URL.parse(text.trim().replace(/^[a-z]+:/i, "http:")) : null;
+  if (!url?.hostname) {
+    throw new Error(t("The address has to look like postgresql://user@host:5432/database or mysql://user@host:3306/database.", "주소는 postgresql://user@host:5432/database나 mysql://user@host:3306/database 모양이어야 해요."));
+  }
+  draft.kind = scheme!.startsWith("postgres") ? "postgres" : "mysql";
+  const dialect = dialectOf(draft);
+  // Square brackets of an IPv6 address are not part of the host.
+  draft.host = url.hostname.replace(/^\[(.*)\]$/, "$1");
+  draft.port = url.port ? Number(url.port) : dialect.port;
+  const mode = (url.searchParams.get("sslmode") ?? url.searchParams.get("ssl-mode") ?? url.searchParams.get("ssl") ?? "").toLowerCase();
+  if (["disable", "disabled", "false", "0"].includes(mode)) draft.tls = isLocal(draft.host) ? "auto" : "off";
+  else if (["require", "required", "prefer", "preferred", "true", "1"].includes(mode)) draft.tls = "noverify";
+  else if (mode.startsWith("verify")) draft.tls = "on";
   if (url.username) draft.user = decodeURIComponent(url.username);
-  draft.database = decodeURIComponent(url.pathname.slice(1)) || draft.user;
+  draft.database = decodeURIComponent(url.pathname.slice(1)) || (dialect.needsDatabase ? draft.user : "");
   return url.password ? decodeURIComponent(url.password) : null;
 }
 
@@ -133,7 +163,8 @@ async function read(form: Form, values: Record<string, any>): Promise<void> {
     draft.name = values.name.trim();
     draft.host = values.host.trim();
     draft.user = values.user.trim();
-    draft.database = values.database.trim() || draft.user;
+    draft.kind = values.kind === "mysql" ? "mysql" : "postgres";
+    draft.database = values.database.trim() || (dialectOf(draft).needsDatabase ? draft.user : "");
     draft.readOnly = values.readOnly;
     draft.tls = values.tls;
     draft.ca = values.ca.trim();
@@ -143,7 +174,8 @@ async function read(form: Form, values: Record<string, any>): Promise<void> {
   const password = values.url?.trim() ? readUrl(draft, values.url) : null;
   if (!draft.host || !draft.user) throw new Error(t("Enter the host and the user.", "호스트와 사용자를 적어 주세요."));
   if (!Number.isInteger(draft.port) || draft.port < 1 || draft.port > 65535) throw new Error(t("The port must be between 1 and 65535.", "포트는 1부터 65535까지예요."));
-  draft.name ||= isLocal(draft.host) ? draft.database : `${draft.database} · ${draft.host}`;
+  const shown = draft.database || draft.user;
+  draft.name ||= isLocal(draft.host) ? shown : `${shown} · ${draft.host}`;
   form.version += 1;
   // The old server's password must not go to another one.
   if (password !== null) await baton.secrets.set(secretName(draft.id), password);
@@ -157,7 +189,7 @@ async function inForm(id: string, work: (form: Form) => Promise<void>): Promise<
   try {
     await work(form);
   } catch (error) {
-    const wrong = error instanceof PgError && error.code === "28P01";
+    const wrong = error instanceof DbError && error.authFailed;
     form.banner = {
       text: errorText(error),
       tone: "danger",
@@ -197,12 +229,36 @@ baton.commands.on("testConnection", ({ id }, { values }) =>
     form.testing = true;
     await baton.views.refresh("connection", id);
     const started = Date.now();
-    const pg = await withPassword(form.draft, () => Pg.connect(connectOptions(form.draft, form.draft.database)));
-    const version = pg.parameters.server_version ?? "?";
-    pg.close();
-    form.banner = { text: t(`Connected to PostgreSQL ${version} (${Date.now() - started} ms).`, `PostgreSQL ${version}에 연결했어요 (${Date.now() - started} ms).`), tone: "ok" };
+    const client = await withPassword(form.draft, () => connect(form.draft, form.draft.database));
+    const product = client.product;
+    client.close();
+    form.banner = { text: t(`Connected to ${product} (${Date.now() - started} ms).`, `${product}에 연결했어요 (${Date.now() - started} ms).`), tone: "ok" };
   }),
 );
+
+/** Another kind of database: its port and user, unless they were typed. */
+baton.commands.on("connectionKind", async ({ id }, { values }) => {
+  const form = formOf(id);
+  const kind: Kind = values.kind === "mysql" ? "mysql" : "postgres";
+  const [before, after] = [dialectOf(form.draft), dialects[kind]];
+  if (before === after) return;
+  const typed = { ...form.draft, ...values, port: Number(values.port) };
+  form.draft = {
+    ...form.draft,
+    name: values.name ?? form.draft.name,
+    host: values.host ?? form.draft.host,
+    tls: values.tls ?? form.draft.tls,
+    ca: values.ca ?? form.draft.ca,
+    servername: values.servername ?? form.draft.servername,
+    readOnly: values.readOnly ?? form.draft.readOnly,
+    kind,
+    port: typed.port === before.port || !Number.isInteger(typed.port) ? after.port : typed.port,
+    user: typed.user === before.user ? after.user : typed.user,
+    database: typed.database === before.user || typed.database === "postgres" ? (after.needsDatabase ? after.user : "") : typed.database,
+  };
+  form.version += 1;
+  await baton.views.refresh("connection", id);
+});
 
 baton.commands.on("formPassword", ({ id }, { values }) =>
   inForm(id, async (form) => {

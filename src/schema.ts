@@ -1,6 +1,7 @@
 // What a database holds: the tree in the side bar.
 
-import type { Pg } from "./pg.ts";
+import type { Client } from "./driver.ts";
+import { readMysqlColumns, readMysqlDatabase } from "./mysql-schema.ts";
 
 export interface Column {
   name: string;
@@ -26,7 +27,10 @@ export interface Schema {
 }
 
 export interface Database {
+  /** The name and version of the server. */
   version: string;
+  /** The schema that names without one are looked up in first: `public`, or MySQL's current database. */
+  home: string;
   others: string[];
   schemas: Schema[];
   /** There are more tables than are shown. */
@@ -54,7 +58,8 @@ const toColumn = ([, name, type, notNull, primary]: (string | null)[]): Column =
 const USER_SCHEMA = `n.nspname NOT IN ('pg_catalog', 'information_schema') AND n.nspname !~ '^pg_(toast|temp)'`;
 const SHOWN = `c.relkind IN ('r', 'p', 'v', 'm', 'f') AND NOT c.relispartition`;
 
-export async function readDatabase(pg: Pg): Promise<Database> {
+export async function readDatabase(pg: Client): Promise<Database> {
+  if (pg.kind === "mysql") return readMysqlDatabase(pg);
   const others = await pg.run(
     "SELECT datname FROM pg_database WHERE datallowconn AND NOT datistemplate AND datname <> current_database() ORDER BY 1 LIMIT 500",
   );
@@ -82,13 +87,15 @@ export async function readDatabase(pg: Pg): Promise<Database> {
     for (const row of columns) byOid.get(row[0]!)?.columns?.push(toColumn(row));
   }
   return {
-    version: pg.parameters.server_version ?? "",
+    version: pg.product,
+    home: "public",
     others: others.map(([name]) => name!),
     schemas: [...schemas.values()],
     cut: found.length > MAX_RELATIONS,
   };
 }
 
-export async function readColumns(pg: Pg, oid: string): Promise<Column[]> {
+export async function readColumns(pg: Client, oid: string): Promise<Column[]> {
+  if (pg.kind === "mysql") return readMysqlColumns(pg, oid);
   return (await pg.run(columnsOf(`a.attrelid = ${Number(oid)}`))).map(toColumn);
 }

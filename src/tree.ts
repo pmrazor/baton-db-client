@@ -1,10 +1,10 @@
 // The side bar: connections with their tables, saved queries and history.
 
+import { dialectOf, tableName } from "./dialect.ts";
+import { type Client, DbError, PasswordNeeded } from "./driver.ts";
 import { t } from "./i18n.ts";
-import { PasswordNeeded, type Pg, PgError } from "./pg.ts";
 import { type Database, readColumns, readDatabase, type Relation } from "./schema.ts";
 import { closeSessions, Session, secretName } from "./sessions.ts";
-import { quoteName } from "./sql.ts";
 import { type Connection, connections, history, newId, ready, save, saved } from "./store.ts";
 
 interface Tree {
@@ -74,7 +74,7 @@ export async function withPassword<T>(connection: Connection, work: () => Promis
 }
 
 /** Uses a connection of its own for a moment, so that the tree takes no socket. */
-async function briefly<T>(connection: Connection, database: string, work: (pg: Pg) => Promise<T>): Promise<T> {
+async function briefly<T>(connection: Connection, database: string, work: (pg: Client) => Promise<T>): Promise<T> {
   const session = new Session(connection.id);
   try {
     return await withPassword(connection, async () => work(await session.open(connection, database)));
@@ -96,7 +96,7 @@ async function load(id: string, database?: string): Promise<void> {
     known.set(`${id}/${name}`, tree.data);
   } catch (error) {
     tree.error = errorText(error);
-    if (error instanceof PgError && error.code === "28P01") tree.error = t("Wrong user or password.", "사용자 이름이나 비밀번호가 틀렸어요.");
+    if (error instanceof DbError && error.authFailed) tree.error = t("Wrong user or password.", "사용자 이름이나 비밀번호가 틀렸어요.");
   }
   tree.loading = false;
   await refreshTree();
@@ -183,7 +183,7 @@ function connectionRow(connection: Connection): Row {
         icon: "folder",
         title: schema.name,
         detail: String(schema.relations.length),
-        collapsed: schema.name !== "public",
+        collapsed: schema.name !== tree.data.home,
         children: schema.relations.map((relation) => relationRow(connection, tree, schema.name, relation)),
       });
     }
@@ -216,7 +216,7 @@ function connectionRow(connection: Connection): Row {
     subtitle: tree?.database ?? connection.database,
     detail: tree?.loading ? "…" : connection.readOnly ? t("read-only", "읽기 전용") : undefined,
     tone: tree?.error ? "danger" : tree?.data ? "ok" : "normal",
-    tooltip: `${connection.user}@${connection.host}:${connection.port}${tree?.data ? ` · PostgreSQL ${tree.data.version}` : ""}`,
+    tooltip: `${connection.user}@${connection.host}:${connection.port}${tree?.data ? ` · ${tree.data.version}` : ` · ${dialectOf(connection).label}`}`,
     // Once connected, a click opens and closes its rows.
     command: tree ? undefined : { command: "connect", args },
     actions: [
@@ -251,7 +251,7 @@ baton.views.provide("connections", async () => {
     return {
       body: {
         type: "message",
-        text: t("Connect to a PostgreSQL database.", "PostgreSQL 데이터베이스에 연결해 보세요."),
+        text: t("Connect to a PostgreSQL or MySQL database.", "PostgreSQL이나 MySQL 데이터베이스에 연결해 보세요."),
         button: { label: t("Add a connection", "연결 추가"), command: "addConnection" },
       },
     };
@@ -372,10 +372,11 @@ export function forget(id: string): void {
 }
 
 export function selectOf(connection: string, schema: string, name: string): string {
+  const dialect = dialectOf(connectionOf(connection) ?? {});
   const relation = trees
     .get(connection)
     ?.data?.schemas.find((one) => one.name === schema)
     ?.relations.find((one) => one.name === name);
-  const columns = relation?.columns?.length ? relation.columns.map((one) => `  ${quoteName(one.name)}`).join(",\n") : "  *";
-  return `SELECT\n${columns}\nFROM ${quoteName(schema)}.${quoteName(name)}\nLIMIT 100;\n`;
+  const columns = relation?.columns?.length ? relation.columns.map((one) => `  ${dialect.quoteName(one.name)}`).join(",\n") : "  *";
+  return `SELECT\n${columns}\nFROM ${tableName(dialect, schema, name)}\nLIMIT 100;\n`;
 }

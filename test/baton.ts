@@ -17,6 +17,9 @@ export class Baton {
   readonly toasts: string[] = [];
   readonly logs: string[] = [];
   readonly refreshed: string[] = [];
+  /** Files of the folder that the extension wrote, and those it opened in the editor. */
+  readonly files = new Map<string, string>();
+  readonly edited: string[] = [];
   readonly settings: Json = { pageSize: 500, confirm: true };
   stopped: string | null = null;
   /** What the user answers next. */
@@ -122,6 +125,13 @@ export class Baton {
       case "views.open":
         this.opened.push(params);
         return null;
+      case "files.write":
+        this.files.set(params.path, params.text);
+        return null;
+      case "editor.open":
+        if (!this.files.has(params.path)) throw new Error("no such file");
+        this.edited.push(params.path);
+        return null;
       case "views.refresh":
         this.refreshed.push(params.view);
         return null;
@@ -135,7 +145,7 @@ export class Baton {
       case "socket.startTls": {
         const { socket, host } = this.sockets.get(params.id)!;
         const options = params.tls ?? params;
-        const secure = tls.connect({ socket, servername: options.servername ?? host, ca: options.ca ?? undefined });
+        const secure = tls.connect({ socket, servername: options.servername ?? host, ca: options.ca ?? undefined, rejectUnauthorized: options.verify !== false });
         await new Promise((resolve, reject) => secure.once("secureConnect", resolve).once("error", reject));
         secure.on("error", () => {});
         this.keep(params.id, secure, host);

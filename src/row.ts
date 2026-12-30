@@ -2,7 +2,7 @@
 
 import { JSONS } from "./cells.ts";
 import { t } from "./i18n.ts";
-import type { Field, Value } from "./pg.ts";
+import type { Field, Value } from "./driver.ts";
 
 /** What is shown, by the key of the tab with the result. The rows are its own list, which may be emptied. */
 const shown = new Map<string, { fields: Field[]; rows: Value[][]; index: number; column: number }>();

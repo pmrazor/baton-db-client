@@ -1,37 +1,39 @@
 // What could be typed next in SQL. Knows nothing of Baton but the shape of its answer.
 
+import { type Dialect, dialects } from "./dialect.ts";
+import type { Kind } from "./driver.ts";
 import type { Column, Database, Relation } from "./schema.ts";
 import { splitSql, type Token, tokens } from "./sql.ts";
 
 const words = (text: string): string[] => text.trim().split(/\s+/);
 
 /** Offered as they are; `_` stands for a space. */
-const KEYWORDS = words(`
-  SELECT FROM WHERE JOIN LEFT_JOIN RIGHT_JOIN FULL_JOIN INNER_JOIN CROSS_JOIN LATERAL ON USING GROUP_BY ORDER_BY HAVING LIMIT
-  OFFSET DISTINCT AS AND OR NOT IN EXISTS BETWEEN LIKE ILIKE IS_NULL IS_NOT_NULL NULL TRUE FALSE CASE WHEN THEN ELSE END ASC DESC
-  NULLS_LAST NULLS_FIRST UNION UNION_ALL INTERSECT EXCEPT WITH RECURSIVE INSERT_INTO VALUES UPDATE SET DELETE_FROM RETURNING
-  ON_CONFLICT DO_NOTHING DO_UPDATE_SET CREATE_TABLE CREATE_INDEX CREATE_VIEW ALTER_TABLE DROP_TABLE TRUNCATE ADD_COLUMN DROP_COLUMN
-  PRIMARY_KEY REFERENCES UNIQUE DEFAULT BEGIN COMMIT ROLLBACK EXPLAIN EXPLAIN_ANALYZE OVER PARTITION_BY FILTER INTERVAL FOR_UPDATE
-`).map((word) => word.replaceAll("_", " "));
+const COMMON_KEYWORDS = `
+  SELECT FROM WHERE JOIN LEFT_JOIN RIGHT_JOIN INNER_JOIN CROSS_JOIN LATERAL ON USING GROUP_BY ORDER_BY HAVING LIMIT
+  OFFSET DISTINCT AS AND OR NOT IN EXISTS BETWEEN LIKE IS_NULL IS_NOT_NULL NULL TRUE FALSE CASE WHEN THEN ELSE END ASC DESC
+  UNION UNION_ALL INTERSECT EXCEPT WITH RECURSIVE INSERT_INTO VALUES UPDATE SET DELETE_FROM
+  CREATE_TABLE CREATE_INDEX CREATE_VIEW ALTER_TABLE DROP_TABLE TRUNCATE ADD_COLUMN DROP_COLUMN
+  PRIMARY_KEY REFERENCES UNIQUE DEFAULT BEGIN COMMIT ROLLBACK EXPLAIN EXPLAIN_ANALYZE OVER PARTITION_BY INTERVAL FOR_UPDATE`;
 
-const FUNCTIONS = words(`
-  count sum avg min max coalesce nullif greatest least now date_trunc extract to_char to_date to_timestamp age lower upper length
-  trim substring replace concat concat_ws split_part string_agg array_agg json_agg jsonb_agg json_build_object jsonb_build_object
-  row_number rank dense_rank lag lead first_value last_value round ceil floor abs random generate_series unnest array_length cast
-  regexp_replace regexp_matches gen_random_uuid
-`);
+const KEYWORDS: Record<Kind, string[]> = {
+  postgres: words(`${COMMON_KEYWORDS} FULL_JOIN ILIKE NULLS_LAST NULLS_FIRST RETURNING ON_CONFLICT DO_NOTHING DO_UPDATE_SET FILTER`),
+  mysql: words(`${COMMON_KEYWORDS} ON_DUPLICATE_KEY_UPDATE REPLACE_INTO INSERT_IGNORE SHOW_TABLES SHOW_DATABASES SHOW_CREATE_TABLE DESCRIBE USE
+    AUTO_INCREMENT START_TRANSACTION STRAIGHT_JOIN REGEXP`),
+};
+for (const list of Object.values(KEYWORDS)) list.forEach((word, i) => (list[i] = word.replaceAll("_", " ")));
 
-/** Names that have to be quoted, though they look plain. */
-const RESERVED = new Set(
-  words(`
-    all analyse analyze and any array as asc asymmetric both case cast check collate column constraint create current_date current_role
-    current_time current_timestamp current_user default deferrable desc distinct do else end except false fetch for foreign from grant
-    group having in initially intersect into lateral leading limit localtime localtimestamp not null offset on only or order placing
-    primary references returning select session_user some symmetric table then to trailing true union unique user using variadic when
-    where window with authorization binary collation concurrently cross freeze full ilike inner is isnull join left like natural
-    notnull outer overlaps right similar tablesample verbose
-  `),
-);
+const FUNCTIONS: Record<Kind, string[]> = {
+  postgres: words(`
+    count sum avg min max coalesce nullif greatest least now date_trunc extract to_char to_date to_timestamp age lower upper length
+    trim substring replace concat concat_ws split_part string_agg array_agg json_agg jsonb_agg json_build_object jsonb_build_object
+    row_number rank dense_rank lag lead first_value last_value round ceil floor abs random generate_series unnest array_length cast
+    regexp_replace regexp_matches gen_random_uuid`),
+  mysql: words(`
+    count sum avg min max coalesce nullif greatest least ifnull if now curdate curtime date_format str_to_date date_add date_sub
+    datediff timestampdiff extract year month day lower upper length char_length trim substring substring_index replace concat
+    concat_ws group_concat json_extract json_unquote json_object json_array json_arrayagg json_objectagg json_contains row_number rank
+    dense_rank lag lead first_value last_value round ceil floor abs rand uuid last_insert_id found_rows cast convert regexp_replace`),
+};
 
 /** Words that can't be the alias of a table before them. */
 const NO_ALIAS = new Set(words("where on using set values join left right full inner cross natural group order having limit offset union intersect except returning window for fetch select default lateral tablesample when do"));
@@ -39,10 +41,17 @@ const NO_ALIAS = new Set(words("where on using set values join left right full i
 /** After these a table is named. */
 const BEFORE_TABLE = new Set(words("from join into update table truncate only"));
 
-const nameToInsert = (name: string): string => (/^[a-z_][a-z0-9_$]*$/.test(name) && !RESERVED.has(name) ? name : `"${name.replaceAll('"', '""')}"`);
+/** The rules of the statement that is being completed; one at a time, as completing doesn't wait for anything. */
+let dialect: Dialect = dialects.postgres;
+
+const nameToInsert = (name: string): string => (dialect.plainName(name) ? name : dialect.quoteName(name));
 
 /** The name as the server understands it. */
-const nameOf = (token: Token): string => (token.kind === "name" ? token.text.slice(1, -1).replaceAll('""', '"') : token.text.toLowerCase());
+function nameOf(token: Token): string {
+  if (token.kind !== "name") return dialect.foldName(token.text);
+  const quote = token.text[0];
+  return token.text.slice(1, token.text.endsWith(quote) && token.text.length > 1 ? -1 : undefined).replaceAll(quote + quote, quote);
+}
 
 const isName = (token: Token | undefined): token is Token => token?.kind === "word" || token?.kind === "name";
 const isWord = (token: Token | undefined, set: Set<string>): boolean => token?.kind === "word" && set.has(token.text.toLowerCase());
@@ -55,8 +64,8 @@ interface Used {
 }
 
 function findRelation(database: Database, schema: string | null, name: string): Relation | null {
-  // Without a schema, `public` first; the search path isn't known.
-  const schemas = schema === null ? [...database.schemas].sort((a, b) => Number(b.name === "public") - Number(a.name === "public")) : database.schemas.filter((one) => one.name === schema);
+  // Without a schema, `public` or MySQL's current database first; the search path isn't known.
+  const schemas = schema === null ? [...database.schemas].sort((a, b) => Number(b.name === database.home) - Number(a.name === database.home)) : database.schemas.filter((one) => one.name === schema);
   for (const one of schemas) {
     const found = one.relations.find((relation) => relation.name === name);
     if (found) return found;
@@ -125,17 +134,20 @@ const relationItem = (relation: Relation, schema: string, qualify: boolean): Com
 });
 
 /** Everything that fits at `offset`; Baton picks those that go on with what is typed. */
-export function complete(sql: string, offset: number, database: Database = { version: "", others: [], schemas: [], cut: false }): Completion[] | null {
-  const statement = splitSql(sql).findLast((one) => one.start <= offset);
+export function complete(sql: string, offset: number, database: Database = { version: "", home: "public", others: [], schemas: [], cut: false }, kind: Kind = "postgres"): Completion[] | null {
+  dialect = dialects[kind];
+  const statement = splitSql(sql, kind).findLast((one) => one.start <= offset);
   const from = statement?.start ?? 0;
   const between = statement ? sql.slice(from + statement.text.length, offset) : "";
   // Behind its `;`, a new one starts.
-  const inside = statement && !between.includes(";") ? [...tokens(statement.text)].map((one) => ({ ...one, start: one.start + from, end: one.end + from })) : [];
+  const inside = statement && !between.includes(";") ? [...tokens(statement.text, kind)].map((one) => ({ ...one, start: one.start + from, end: one.end + from })) : [];
 
   // In a string, a name in quotes or a comment; those that aren't closed go on to the end.
-  for (const token of tokens(sql)) {
+  for (const token of tokens(sql, kind)) {
     if (token.start >= offset) break;
-    const closed = token.kind === "comment" ? token.text.startsWith("/*") && token.text.endsWith("*/") : token.text.length > 1 && token.text.at(-1) === (token.kind === "name" ? '"' : token.text[0] === "$" ? "$" : "'");
+    const quote = token.kind === "name" || kind === "mysql" ? token.text[0] : token.text[0] === "$" ? "$" : "'";
+    // A line comment goes on to the end of the line, so right behind it is still in it.
+    const closed = token.text.startsWith("/*") ? token.text.length > 3 && token.text.endsWith("*/") : token.kind !== "comment" && token.text.length > 1 && token.text.at(-1) === quote;
     if (token.kind !== "word" && token.kind !== "mark" && (offset < token.end || (offset === token.end && !closed))) return null;
   }
 
@@ -160,14 +172,14 @@ export function complete(sql: string, offset: number, database: Database = { ver
     return (findRelation(database, null, name)?.columns ?? []).map((column) => columnItem(column, null));
   }
 
-  const relations = database.schemas.flatMap((schema) => schema.relations.map((one) => relationItem(one, schema.name, schema.name !== "public")));
+  const relations = database.schemas.flatMap((schema) => schema.relations.map((one) => relationItem(one, schema.name, schema.name !== database.home)));
   const schemas = database.schemas.map((schema): Completion => ({ label: schema.name, kind: "schema", insert: nameToInsert(schema.name) }));
   const named = withNames(all).map((name): Completion => ({ label: name, kind: "table", detail: "WITH", insert: nameToInsert(name) }));
 
   // In the case that the user writes in.
   const sample = typed?.text ?? before.find((token) => token.kind === "word")?.text ?? "";
   const lower = sample !== "" && sample === sample.toLowerCase();
-  const keywords = KEYWORDS.map((word): Completion => ({ label: lower ? word.toLowerCase() : word, kind: "keyword" }));
+  const keywords = KEYWORDS[kind].map((word): Completion => ({ label: lower ? word.toLowerCase() : word, kind: "keyword" }));
 
   if (isWord(last, BEFORE_TABLE)) return [...named, ...relations, ...schemas, ...keywords].slice(0, 5_000);
 
@@ -180,6 +192,6 @@ export function complete(sql: string, offset: number, database: Database = { ver
     }),
   );
   const aliases = used.filter((one) => one.alias !== one.relation?.name).map((one): Completion => ({ label: one.alias, kind: "variable", detail: one.relation?.name, insert: nameToInsert(one.alias) }));
-  const functions = FUNCTIONS.map((name): Completion => ({ label: name, kind: "function" }));
+  const functions = FUNCTIONS[kind].map((name): Completion => ({ label: name, kind: "function" }));
   return [...columns, ...aliases, ...keywords, ...functions, ...named, ...relations, ...schemas].slice(0, 5_000);
 }

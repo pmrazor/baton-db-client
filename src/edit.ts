@@ -1,6 +1,7 @@
 // Makes the SQL that filters and changes rows. No views and no connection here.
 
-import { quoteName } from "./sql.ts";
+import type { Dialect } from "./dialect.ts";
+import type { Value } from "./driver.ts";
 
 /** What has to be known of a column to change it. */
 export interface EditColumn {
@@ -11,32 +12,26 @@ export interface EditColumn {
   text: boolean;
   /** Only the server gives its values. */
   fixed: boolean;
+  /** MySQL bytes, shown as `0x…`; they can't be typed. */
+  binary?: boolean;
 }
 
-export type Value = string | null;
-
-/** Read the same by the server whatever `standard_conforming_strings` is. */
-export function quoteValue(value: Value): string {
-  if (value === null) return "NULL";
-  const quoted = `'${value.replaceAll("'", "''")}'`;
-  return value.includes("\\") ? `E${quoted.replaceAll("\\", "\\\\")}` : quoted;
-}
-
-export const tableName = (schema: string, name: string): string => `${quoteName(schema)}.${quoteName(name)}`;
+/** A column of a key and its value. */
+export type KeyPart = [name: string, value: Value, binary?: boolean];
 
 export const OPERATORS = ["contains", "=", "<>", ">", ">=", "<", "<=", "is null", "is not null"] as const;
 export type Operator = (typeof OPERATORS)[number];
 
-export function condition(column: string, operator: Operator, value: string): string {
-  const name = quoteName(column);
+export function condition(dialect: Dialect, column: string, operator: Operator, value: string): string {
+  const name = dialect.quoteName(column);
   if (operator === "is null" || operator === "is not null") return `${name} ${operator.toUpperCase()}`;
-  // `\` is what escapes in LIKE.
-  if (operator === "contains") return `${name}::text ILIKE ${quoteValue(`%${value.replace(/[\\%_]/g, "\\$&")}%`)}`;
-  return `${name} ${operator} ${quoteValue(value)}`;
+  if (operator === "contains") return dialect.contains(name, value);
+  return `${name} ${operator} ${dialect.quoteValue(value)}`;
 }
 
 /** Finds the one row again. */
-export const keyCondition = (key: [string, Value][]): string => key.map(([name, value]) => `${quoteName(name)} = ${quoteValue(value)}`).join(" AND ");
+export const keyCondition = (dialect: Dialect, key: KeyPart[]): string =>
+  key.map(([name, value, binary]) => `${dialect.quoteName(name)} = ${dialect.quoteValue(value, binary)}`).join(" AND ");
 
 /** An editor may change the line ends of a text that nobody touched. */
 const sameLines = (text: string): string => text.replace(/\r\n?/g, "\n");
@@ -57,16 +52,16 @@ export interface Change {
 }
 
 /** Also checks that the values that are replaced are still those that the user saw. */
-export function updateSql(table: string, changes: Change[], key: [string, Value][]): string {
-  const sets = changes.map(({ column, after }) => `${quoteName(column)} = ${quoteValue(after)}`);
-  // `format` gives a value the way it was sent to us; a cast to text differs for some types.
-  const same = changes.map(({ column, before }) => (before === null ? `${quoteName(column)} IS NULL` : `format('%s', ${quoteName(column)}) = ${quoteValue(before)}`));
-  return `UPDATE ${table}\nSET ${sets.join(",\n    ")}\nWHERE ${[keyCondition(key), ...same].join("\n  AND ")}`;
+export function updateSql(dialect: Dialect, table: string, changes: Change[], key: KeyPart[]): string {
+  const name = dialect.quoteName;
+  const sets = changes.map(({ column, after }) => `${name(column)} = ${dialect.quoteValue(after)}`);
+  const same = changes.map(({ column, before }) => (before === null ? `${name(column)} IS NULL` : dialect.same(name(column), before)));
+  return `UPDATE ${table}\nSET ${sets.join(",\n    ")}\nWHERE ${[keyCondition(dialect, key), ...same].join("\n  AND ")}`;
 }
 
-export function insertSql(table: string, values: [string, Value][]): string {
-  if (!values.length) return `INSERT INTO ${table} DEFAULT VALUES`;
-  return `INSERT INTO ${table} (${values.map(([name]) => quoteName(name)).join(", ")})\nVALUES (${values.map(([, value]) => quoteValue(value)).join(", ")})`;
+export function insertSql(dialect: Dialect, table: string, values: [string, Value][]): string {
+  if (!values.length) return dialect.insertDefaults(table);
+  return `INSERT INTO ${table} (${values.map(([name]) => dialect.quoteName(name)).join(", ")})\nVALUES (${values.map(([, value]) => dialect.quoteValue(value)).join(", ")})`;
 }
 
-export const deleteSql = (table: string, key: [string, Value][]): string => `DELETE FROM ${table}\nWHERE ${keyCondition(key)}`;
+export const deleteSql = (dialect: Dialect, table: string, key: KeyPart[]): string => `DELETE FROM ${table}\nWHERE ${keyCondition(dialect, key)}`;

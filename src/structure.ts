@@ -1,9 +1,12 @@
 // All about one table or view: for its structure, and for changing its rows.
 
+import { dialects, tableName as nameOf } from "./dialect.ts";
+import type { Client, Value } from "./driver.ts";
 import type { EditColumn } from "./edit.ts";
-import { quoteValue, tableName } from "./edit.ts";
-import type { Pg } from "./pg.ts";
-import { quoteName } from "./sql.ts";
+import { readMysqlStructure } from "./mysql-schema.ts";
+
+const { quoteName, quoteValue } = dialects.postgres;
+const tableName = (schema: string, name: string): string => nameOf(dialects.postgres, schema, name);
 
 export interface FullColumn extends EditColumn {
   default: string | null;
@@ -22,6 +25,10 @@ export interface Constraint {
   definition: string;
   /** The other table of a foreign key. */
   table: { schema: string; name: string } | null;
+  /** The columns of a key in the table that has it; for one that refers to this table, those of the other table. */
+  columns: string[];
+  /** The columns that a foreign key refers to, in the same order. */
+  references: string[];
   /** Deleting a row there deletes those that refer to it. */
   cascades: boolean;
 }
@@ -40,10 +47,13 @@ export interface Structure {
   incoming: Constraint[];
   indexes: { name: string; definition: string; ofConstraint: boolean }[];
   triggers: { name: string; definition: string }[];
+  /** SQL that makes it again, where the server writes it. */
+  create?: string;
 }
 
-export async function readStructure(pg: Pg, schema: string, name: string): Promise<Structure | null> {
-  const major = Number.parseInt(pg.parameters.server_version ?? "", 10) || 0;
+export async function readStructure(pg: Client, schema: string, name: string): Promise<Structure | null> {
+  if (pg.kind === "mysql") return readMysqlStructure(pg, schema, name);
+  const major = Number.parseInt(pg.version, 10) || 0;
   const [found] = await pg.run(`
     SELECT c.oid, c.relkind, obj_description(c.oid, 'pg_class'),
       CASE WHEN c.relkind IN ('v', 'm') THEN pg_get_viewdef(c.oid, true) WHEN c.relkind = 'p' THEN pg_get_partkeydef(c.oid) END
@@ -62,16 +72,20 @@ export async function readStructure(pg: Pg, schema: string, name: string): Promi
     ORDER BY a.attnum`);
   const constraints = (own: boolean): Promise<Value[][]> =>
     pg.run(`
-    SELECT o.conname, o.contype, pg_get_constraintdef(o.oid, true), n.nspname, c.relname, o.confdeltype = 'c'
+    SELECT o.conname, o.contype, pg_get_constraintdef(o.oid, true), n.nspname, c.relname, o.confdeltype = 'c',
+      ${["conkey", "confkey"].map((list) => `array_to_json(ARRAY(SELECT a.attname FROM unnest(o.${list}) WITH ORDINALITY k (num, place)
+        JOIN pg_attribute a ON a.attrelid = o.${list === "conkey" ? "conrelid" : "confrelid"} AND a.attnum = k.num ORDER BY k.place))`).join(", ")}
     FROM pg_constraint o LEFT JOIN pg_class c ON c.oid = o.${own ? "confrelid" : "conrelid"} LEFT JOIN pg_namespace n ON n.oid = c.relnamespace
     WHERE o.${own ? "conrelid" : "confrelid"} = ${oid} AND o.contype IN (${own ? "'p', 'u', 'x', 'c', 'f'" : "'f'"})
     ORDER BY array_position(ARRAY['p', 'u', 'x', 'c', 'f'], o.contype::text), 1 LIMIT 500`);
-  const toConstraint = ([conname, kind, definition, otherSchema, other, cascades]: Value[]): Constraint => ({
+  const toConstraint = ([conname, kind, definition, otherSchema, other, cascades, columns, references]: Value[]): Constraint => ({
     name: conname!,
     kind: kind!,
     definition: definition!,
     table: other === null ? null : { schema: otherSchema!, name: other },
     cascades: cascades === "t",
+    columns: JSON.parse(columns ?? "[]"),
+    references: JSON.parse(references ?? "[]"),
   });
   const own = await constraints(true);
   const incoming = await constraints(false);
@@ -105,13 +119,12 @@ export async function readStructure(pg: Pg, schema: string, name: string): Promi
   };
 }
 
-type Value = string | null;
-
 /** The columns of the primary key, in its order. */
 export const keyOf = (structure: Structure): FullColumn[] => structure.columns.filter((one) => one.key !== null).sort((a, b) => a.key! - b.key!);
 
-/** SQL that makes the table again. Put together from the catalog, as the server has no function for it. */
+/** SQL that makes the table again. For PostgreSQL, put together from the catalog, as the server has no function for it. */
 export function createSql(structure: Structure): string {
+  if (structure.create !== undefined) return structure.create;
   const { kind, definition } = structure;
   const table = tableName(structure.schema, structure.name);
   const parts: string[] = [];

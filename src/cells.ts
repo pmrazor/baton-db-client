@@ -1,9 +1,9 @@
 // Rows of the database as a table of a view.
 
-import type { Field, Value } from "./pg.ts";
+import type { Field, Value } from "./driver.ts";
 
-const NUMBERS = [20, 21, 23, 26, 700, 701, 1700];
-const BOOL = 16;
+export const NUMBERS = [20, 21, 23, 26, 700, 701, 1700];
+export const BOOL = 16;
 export const JSONS = [114, 3802];
 
 /** A view can have 100 columns, and be 8 MB of JSON where a character takes up to 6 bytes. */

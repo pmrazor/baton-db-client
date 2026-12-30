@@ -4,9 +4,16 @@ import { test } from "node:test";
 
 import { md5Password, saltedPassword, Scram } from "../src/auth.ts";
 import { complete } from "../src/complete.ts";
-import { condition, deleteSql, insertSql, quoteValue, typedValue, updateSql } from "../src/edit.ts";
+import { dialects } from "../src/dialect.ts";
+import { condition, deleteSql, insertSql, typedValue, updateSql } from "../src/edit.ts";
+import { encryptedPassword, nativePassword, readPublicKey, rsaEncrypt, sha2Password } from "../src/mysql-auth.ts";
+import { fileName, type Format, utf8Length, writerFor } from "../src/formats.ts";
 import type { Database } from "../src/schema.ts";
-import { controlsTransaction, danger, mayHoldPassword, onlyReads, splitSql, statementAt } from "../src/sql.ts";
+import { controlsTransaction, danger, mayHoldPassword, onlyReads, splitSql, statementAt, tableOf } from "../src/sql.ts";
+
+const pg = dialects.postgres;
+const my = dialects.mysql;
+const quoteValue = pg.quoteValue;
 
 const texts = (sql: string) => splitSql(sql).map((one) => one.text);
 const one = (sql: string) => splitSql(sql)[0];
@@ -95,7 +102,7 @@ const relation = (name: string, columns: string[], kind = "r") => ({
   oid: name, name, kind, rows: 0, columns: columns.map((column) => ({ name: column, type: "int", notNull: false, primary: false })),
 });
 const shop: Database = {
-  version: "17", others: [], cut: false,
+  version: "17", home: "public", others: [], cut: false,
   schemas: [
     { name: "public", relations: [relation("users", ["id", "name", "Big Name", "order"]), relation("orders", ["id", "user_id", "total"])] },
     { name: "audit", relations: [relation("logs", ["at", "what"])] },
@@ -150,14 +157,14 @@ test("writes SQL for rows", () => {
   assert.equal(quoteValue("it's"), "'it''s'");
   assert.equal(quoteValue("\\'; drop"), "E'\\\\''; drop'");
   assert.equal(quoteValue(null), "NULL");
-  assert.equal(condition('a"b', "contains", "5%_\\"), `"a""b"::text ILIKE E'%5\\\\%\\\\_\\\\\\\\%'`);
-  assert.equal(condition("a", "is null", "x"), '"a" IS NULL');
+  assert.equal(condition(pg, 'a"b', "contains", "5%_\\"), `"a""b"::text ILIKE E'%5\\\\%\\\\_\\\\\\\\%'`);
+  assert.equal(condition(pg, "a", "is null", "x"), '"a" IS NULL');
   assert.equal(
-    updateSql('"s"."t"', [{ column: "a", before: "1", after: null }, { column: "b", before: null, after: "x" }], [["id", "7"], ["k", "v"]]),
+    updateSql(pg, '"s"."t"', [{ column: "a", before: "1", after: null }, { column: "b", before: null, after: "x" }], [["id", "7"], ["k", "v"]]),
     `UPDATE "s"."t"\nSET "a" = NULL,\n    "b" = 'x'\nWHERE "id" = '7' AND "k" = 'v'\n  AND format('%s', "a") = '1'\n  AND "b" IS NULL`,
   );
-  assert.equal(insertSql("t", []), "INSERT INTO t DEFAULT VALUES");
-  assert.equal(deleteSql("t", [["id", "1"]]), `DELETE FROM t\nWHERE "id" = '1'`);
+  assert.equal(insertSql(pg, "t", []), "INSERT INTO t DEFAULT VALUES");
+  assert.equal(deleteSql(pg, "t", [["id", "1"]]), `DELETE FROM t\nWHERE "id" = '1'`);
 });
 
 test("reads what was typed", () => {
@@ -169,4 +176,118 @@ test("reads what was typed", () => {
   assert.equal(typedValue(column(), "a\r\nb", "a\nb", false), "a\r\nb", "line ends alone are no change");
   assert.equal(typedValue(column({ text: false }), "1", "", false), null);
   assert.equal(typedValue(column({ text: false, notNull: true }), "1", "", undefined), "");
+});
+
+test("writes rows in each format", () => {
+  const fields = [{ name: "id", type: 23 }, { name: "t", type: 25 }, { name: "ok", type: 16 }];
+  const write = (format: Format, rows: (string | null)[][], header = true) => {
+    const writer = writerFor(format, fields, header, '"s"."t"', dialects.postgres);
+    return writer.start + rows.map((row) => writer.row(row)).join("") + writer.end();
+  };
+  assert.equal(write("csv", [["1", "a\r\nb", "t"], ["2", null, null], ["3", "", "f"]]), 'id,t,ok\n1,"a\r\nb",t\n2,,\n3,"",f\n');
+  assert.equal(write("csv", [], false), "");
+  assert.equal(write("tsv", [["1", "a\tb", "t"]], false), '1\t"a\tb"\tt\n');
+  assert.equal(write("json", []), "[]\n");
+  assert.equal(write("json", [["01", "x", "t"]]), '[\n  {"id": "01", "t": "x", "ok": true}\n]\n', "a number is kept only when it reads the same");
+  assert.equal(write("sql", []), "");
+  const many = write("sql", Array.from({ length: 101 }, (_, i) => [String(i), "it's", null]));
+  assert.equal(many.match(/INSERT INTO "s"\."t" \("id", "t", "ok"\) VALUES/g)?.length, 2);
+  assert.ok(many.endsWith(",\n  (99, 'it''s', NULL);\nINSERT INTO \"s\".\"t\" (\"id\", \"t\", \"ok\") VALUES\n  (100, 'it''s', NULL);\n"));
+  assert.equal(write("markdown", [["1", "a|b\\\nc", null]]), "| id | t | ok |\n| ---: | --- | --- |\n| 1 | a\\|b\\\\<br>c |  |\n");
+});
+
+test("names files and counts bytes", () => {
+  assert.equal(utf8Length("aé김😀"), 1 + 2 + 3 + 4);
+  assert.equal(fileName('../a/b:c*"', "markdown", new Date(2026, 0, 2, 3, 4, 5)), "db-exports/__a_b_c__-20260102-030405.md");
+  assert.equal(fileName("  ", "csv", new Date(2026, 11, 31, 23, 59, 59)), "db-exports/export-20261231-235959.csv");
+});
+
+test("finds the table of a simple query", () => {
+  assert.equal(tableOf("select * from users"), "users");
+  assert.equal(tableOf('SELECT a, (select 1 from x) FROM "My"."T" -- c\nWHERE a > 1 order by a;'), '"My"."T"');
+  assert.equal(tableOf("table s.t"), "s.t");
+  assert.equal(tableOf("select extract(year from d) from t"), "t");
+  for (const sql of ["select * from a join b on true", "select * from a, b", "select * from a x", "select * from (select 1) s", "select 1", "with x as (select 1) select * from x", "select * from only t"]) {
+    assert.equal(tableOf(sql), null, sql);
+  }
+});
+
+test("writes SQL for MySQL", () => {
+  assert.equal(my.quoteName("a`b"), "`a``b`");
+  assert.equal(my.quoteValue("it's"), "'it''s'");
+  // `\` means something else in each sql_mode, so such texts are written as bytes of UTF-8.
+  assert.equal(my.quoteValue("a\\b'"), "_utf8mb4 X'615c6227'");
+  assert.equal(my.quoteValue("0xff", true), "0xff");
+  assert.equal(my.quoteValue("0x", true), "X''");
+  assert.equal(my.quoteValue("0xff"), "'0xff'", "only a binary column has bytes");
+  assert.equal(condition(my, "a", "contains", "5%_!"), "CAST(`a` AS CHAR) LIKE '%5!%!_!!%' ESCAPE '!'");
+  assert.equal(insertSql(my, "t", []), "INSERT INTO t () VALUES ()");
+  assert.equal(
+    updateSql(my, "`s`.`t`", [{ column: "a", before: "x", after: "y" }], [["id", "0x01", true]]),
+    "UPDATE `s`.`t`\nSET `a` = 'y'\nWHERE `id` = 0x01\n  AND CAST(`a` AS CHAR CHARACTER SET utf8mb4) COLLATE utf8mb4_bin = 'x'",
+  );
+});
+
+test("splits MySQL like the mysql client", () => {
+  const split = (sql: string) => splitSql(sql, "mysql").map((one) => one.text);
+  assert.deepEqual(split("select 'a;\\';' ; select \"b;\"\"\" # c;\n; select `x;``y` -- d;\n;select 1--2;"), ["select 'a;\\';'", 'select "b;"""', "select `x;``y`", "select 1--2"]);
+  assert.deepEqual(split("/*!40101 SET NAMES utf8 */; /* gone; */ select 1"), ["/*!40101 SET NAMES utf8 */", "select 1"]);
+  assert.deepEqual(split("select $$a; b$$"), ["select $$a", "b$$"], "no dollar quoting");
+  // Bodies of procedures and triggers end with their END.
+  const body = "CREATE DEFINER=`root`@`%` PROCEDURE p() BEGIN DECLARE x INT; IF x THEN SELECT CASE WHEN 1 THEN 2 END; END IF; WHILE x DO SET x = 0; END WHILE; lbl: BEGIN SELECT 1; END lbl; END";
+  assert.deepEqual(split(`${body}; select 2`), [body, "select 2"]);
+  assert.deepEqual(split("create trigger t before insert on a for each row begin set new.x = 1; end;\nselect 3"), ["create trigger t before insert on a for each row begin set new.x = 1; end", "select 3"]);
+  assert.deepEqual(split("begin; select 1; commit"), ["begin", "select 1", "commit"], "a transaction isn't a block");
+  // DELIMITER, as in dumps and scripts for the mysql client.
+  assert.deepEqual(split("DELIMITER $$\nCREATE PROCEDURE q() BEGIN SELECT 1; END$$\nDELIMITER ;\nselect 4;"), ["CREATE PROCEDURE q() BEGIN SELECT 1; END", "select 4"]);
+  assert.deepEqual(split("delimiter //\nselect 1; select 2//select 3//"), ["select 1; select 2", "select 3"]);
+  assert.equal(tableOf("select * from `My T` where 1", "mysql"), "`My T`");
+});
+
+test("knows the statements that would end a read-only MySQL connection", () => {
+  const sql = (text: string) => controlsTransaction(splitSql(text, "mysql")[0]);
+  assert.ok(sql("set session transaction read write"));
+  assert.ok(sql("SET @@session.transaction_read_only = 0"));
+  assert.ok(sql("set autocommit = 0"));
+  assert.ok(sql("XA START 'x'"));
+  assert.ok(!sql("set @a = 1"));
+});
+
+test("logs in to MySQL", () => {
+  const nonce = new TextEncoder().encode("abcdefghijklmnopqrst");
+  const hex = (bytes: Uint8Array) => Buffer.from(bytes).toString("hex");
+  // As MySQL computes them.
+  const sha1 = (data: Buffer) => crypto.createHash("sha1").update(data).digest();
+  const once = sha1(Buffer.from("pässword"));
+  const expected = Buffer.from(once.map((byte, i) => byte ^ sha1(Buffer.concat([Buffer.from(nonce), sha1(once)]))[i]));
+  assert.equal(hex(nativePassword("pässword", nonce)), expected.toString("hex"));
+  assert.equal(nativePassword("", nonce).length, 0);
+  const sha256 = (data: Buffer) => crypto.createHash("sha256").update(data).digest();
+  const first = sha256(Buffer.from("pw"));
+  const mixed = sha256(Buffer.concat([sha256(first), Buffer.from(nonce)]));
+  assert.equal(hex(sha2Password("pw", nonce)), Buffer.from(first.map((byte, i) => byte ^ mixed[i])).toString("hex"));
+
+  // What Node's OpenSSL decrypts with the private key, as the server does.
+  const { publicKey, privateKey } = crypto.generateKeyPairSync("rsa", { modulusLength: 2048 });
+  for (const format of ["spki", "pkcs1"] as const) {
+    const pem = publicKey.export({ type: format, format: "pem" }) as string;
+    assert.equal(readPublicKey(pem).e, 65537n);
+    const secret = encryptedPassword(pem, "pässword", nonce);
+    const plain = crypto.privateDecrypt({ key: privateKey, padding: crypto.constants.RSA_PKCS1_OAEP_PADDING, oaepHash: "sha1" }, secret);
+    const password = Buffer.from(plain.map((byte, i) => byte ^ nonce[i % nonce.length]));
+    assert.equal(password.toString(), "pässword\0");
+  }
+  assert.throws(() => rsaEncrypt(publicKey.export({ type: "spki", format: "pem" }) as string, new Uint8Array(300)), /too long/);
+});
+
+test("completes MySQL names", () => {
+  const database = { version: "", home: "shop", others: [], cut: false, schemas: [
+    { name: "shop", relations: [{ oid: "1", name: "Orders", kind: "r", rows: 1, columns: [{ name: "order id", type: "int", notNull: true, primary: true }] }] },
+  ] };
+  const labels = (sql: string) => complete(sql, sql.length, database, "mysql")?.filter((one) => one.kind !== "keyword" && one.kind !== "function");
+  assert.deepEqual(labels("select * from ")?.map((one) => one.insert), ["Orders", "shop"]);
+  assert.deepEqual(labels("select o. from Orders o".slice(0, 9))?.map((one) => one.insert), []);
+  assert.deepEqual(labels("select * from Orders o where o.")?.map((one) => one.insert), ["`order id`"]);
+  assert.equal(complete("select # note", 13, database, "mysql"), null, "in a comment");
+  assert.ok(complete("select ", 7, database, "mysql")!.some((one) => one.label === "group_concat"));
 });

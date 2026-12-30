@@ -2,70 +2,26 @@
 // https://www.postgresql.org/docs/current/protocol.html
 
 import { md5Password, Scram } from "./auth.ts";
+import { type Address, type Client, type ConnectOptions, DbError, type Field, type Page, PasswordNeeded, type Status, type Value } from "./driver.ts";
 import { t } from "./i18n.ts";
 
-export interface Address {
-  host: string;
-  port: number;
-  /** `null`: not encrypted. */
-  tls: TlsOptions | null;
-}
-
-export interface ConnectOptions extends Address {
-  user: string;
-  database: string;
-  /** Whether the password may be sent as it is, if the server asks for that: only where nobody else can read it. */
-  plainPassword: boolean;
-  /** Called only if the server wants a password. `null` if there is none. */
-  password: () => Promise<string | null>;
-  signal?: AbortSignal;
-}
-
-export interface Field {
-  name: string;
-  /** The type's number in `pg_type`. */
-  type: number;
-}
-
-export type Value = string | null;
-
-export interface Page {
-  rows: Value[][];
-  /** About how much memory the rows take. */
-  bytes: number;
-  /** Whether there may be more rows to `fetch`. */
-  more: boolean;
-  /** The columns with a value that was too long to keep whole. */
-  cut: Set<number>;
-}
-
-/** Idle, in a transaction, or in one that failed. */
-export type Status = "I" | "T" | "E";
-
-/** What the server says went wrong. */
-export class PgError extends Error {
-  readonly code: string;
-  readonly severity: string;
-  readonly detail?: string;
-  readonly hint?: string;
-  readonly where?: string;
-  /** The character of the statement it is about, counted from 1. */
-  readonly position?: number;
-
+/** What PostgreSQL says went wrong. */
+export class PgError extends DbError {
   constructor(fields: Record<string, string>) {
-    super(fields.M ?? "Unknown error");
+    const code = fields.C ?? "";
+    super(fields.M ?? "Unknown error", {
+      code,
+      severity: fields.V ?? fields.S ?? "ERROR",
+      detail: fields.D,
+      hint: fields.H,
+      where: fields.W,
+      position: fields.P ? Number(fields.P) : undefined,
+      authFailed: code === "28P01",
+      canceled: code === "57014",
+    });
     this.name = "PgError";
-    this.code = fields.C ?? "";
-    this.severity = fields.V ?? fields.S ?? "ERROR";
-    this.detail = fields.D;
-    this.hint = fields.H;
-    this.where = fields.W;
-    this.position = fields.P ? Number(fields.P) : undefined;
   }
 }
-
-/** The server wants a password and none is saved. */
-export class PasswordNeeded extends Error {}
 
 const HANDSHAKE_TIMEOUT = 30_000;
 /** A longer message is thrown away while it arrives. An extension may use 64 MB in all. */
@@ -227,16 +183,16 @@ async function openSocket(address: Address, signal?: AbortSignal): Promise<Socke
   }
 }
 
-/** One connection. It does one thing at a time: wait for each call before the next. */
-export class Pg {
+export class Pg implements Client {
+  readonly kind = "postgres";
   status: Status = "I";
   /** Settings the server told, such as `server_version`. */
   readonly parameters: Record<string, string> = {};
   /** Notices since the last statement started. */
   notices: string[] = [];
   fields: Field[] | null = null;
-  /** What the server says it did, such as `UPDATE 3`. `null` while there may be more rows. */
   tag: string | null = null;
+  affected: number | null = null;
 
   private readonly address: Address;
   private readonly socket: Socket;
@@ -254,6 +210,14 @@ export class Pg {
 
   get closed(): boolean {
     return this.broken || this.socket.closed;
+  }
+
+  get version(): string {
+    return this.parameters.server_version ?? "";
+  }
+
+  get product(): string {
+    return `PostgreSQL ${this.version}`;
   }
 
   static async connect(options: ConnectOptions): Promise<Pg> {
@@ -354,16 +318,13 @@ export class Pg {
     }
   }
 
-  /**
-   * Starts one statement and gives its first rows. Read on with `fetch`, and always end with `finish`:
-   * outside of a transaction, that is what saves its changes. After an error it is already finished.
-   */
   async start(sql: string, rows: number): Promise<Page> {
     // It ends a text in the protocol: what follows would not be sent as SQL.
     if (sql.includes("\0")) throw new Error(t("SQL can't have a zero character.", "SQL에는 NUL 문자를 넣을 수 없어요."));
     this.notices = [];
     this.fields = null;
     this.tag = null;
+    this.affected = null;
     this.unfinished = true;
     const page: Page = { rows: [], bytes: 0, more: true, cut: new Set() };
     const first = Math.min(rows, 100);
@@ -419,6 +380,7 @@ export class Pg {
           return;
         case "C":
           this.tag = decoder.decode(body.subarray(0, body.length - 1));
+          this.affected = /^(INSERT|UPDATE|DELETE|MERGE|COPY|SELECT|MOVE|FETCH) .*?(\d+)$/.exec(this.tag) ? Number(/(\d+)$/.exec(this.tag)![1]) : null;
           page.more = false;
           return;
         case "I":
@@ -441,11 +403,14 @@ export class Pg {
     }
   }
 
-  /** Ends the statement. Its unread rows are dropped, not canceled. An error can still come from here. */
   async finish(): Promise<void> {
     if (!this.unfinished) return;
     this.unfinished = false;
     await this.sync();
+  }
+
+  ping(): Promise<void> {
+    return this.sync();
   }
 
   /** Also tells whether the connection still works. */
@@ -462,7 +427,6 @@ export class Pg {
     }
   }
 
-  /** Runs one short statement and gives all of its rows. */
   async run(sql: string): Promise<Value[][]> {
     const page = await this.start(sql, 20_000);
     await this.finish();

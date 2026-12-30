@@ -2,16 +2,19 @@
 
 import { tableBody } from "./cells.ts";
 import { complete } from "./complete.ts";
+import { openExport } from "./export.ts";
 import { t } from "./i18n.ts";
-import { type Field, type Pg, PgError, type Value } from "./pg.ts";
+import { dialectOf } from "./dialect.ts";
+import { type Client, DbError, type Field, type Kind, type Value } from "./driver.ts";
 import { forgetRow, showRow } from "./row.ts";
 import { closeSession, isExposed, type Session, sessionOf } from "./sessions.ts";
-import { controlsTransaction, danger, mayHoldPassword, onlyReads, quoteName, splitSql, type Statement, statementAt } from "./sql.ts";
+import { controlsTransaction, danger, mayHoldPassword, onlyReads, splitSql, type Statement, statementAt, tableOf } from "./sql.ts";
 import { type Connection, connections, draftOf, dropDraft, history, keepDraft, newId, ready, remember, save, saved } from "./store.ts";
 import { connectionOf, databaseOf, errorText, readAgain, refreshTree, selectOf, withPassword } from "./tree.ts";
 
 interface Result {
   title: string;
+  sql: string;
   fields: Field[] | null;
   rows: Value[][];
   bytes: number;
@@ -23,6 +26,8 @@ interface Result {
   more: boolean;
   /** There were more rows, but they can't be fetched anymore. */
   cut: boolean;
+  /** Some values are not whole. */
+  shortened: boolean;
 }
 
 interface Tab {
@@ -169,6 +174,7 @@ baton.views.provide("query", async ({ key, params }) => {
         : { icon: "play", label: t("Run the selection or the statement at the cursor (⌘/Ctrl+Enter)", "선택한 부분이나 커서가 있는 문장 실행 (⌘/Ctrl+Enter)"), command: "run", args },
       { icon: "list-checks", label: t("Run all", "전체 실행"), command: "run", args: { tab: key, all: true }, disabled: tab.running },
       { icon: "star", label: t("Save the query", "쿼리 저장"), command: "saveQuery", args },
+      { icon: "download", label: t("Export the result", "결과 내보내기"), command: "exportResult", args, disabled: tab.running || !tab.results[tab.shown]?.fields?.length },
       ...(inTransaction
         ? ([
             { icon: "check", label: t("Commit", "커밋"), command: "endTransaction", args: { tab: key, sql: "COMMIT" }, disabled: status === "E" },
@@ -190,9 +196,9 @@ baton.views.provide("query", async ({ key, params }) => {
 
 /** The error with the line it is about, like psql shows it. */
 function describe(error: unknown, statement: Statement, { sql, stopping }: Tab): string {
-  if (!(error instanceof PgError)) return errorText(error);
+  if (!(error instanceof DbError)) return errorText(error);
   // The server uses this code for its own time limits too, and then says so.
-  if (error.code === "57014" && stopping) return t("Stopped.", "멈췄어요.");
+  if (error.canceled && stopping) return t("Stopped.", "멈췄어요.");
   const lines = [`${error.severity} ${error.code}: ${error.message}`];
   if (error.position) {
     // Positions count characters, and JavaScript counts some of them as two.
@@ -213,10 +219,11 @@ function describe(error: unknown, statement: Statement, { sql, stopping }: Tab):
 const pageSize = (): number => Math.round(baton.settings.get("pageSize") ?? 500);
 
 /** Runs one statement. Its connection stays in it if `last` and there may be more rows. */
-async function runStatement(session: Session, pg: Pg, connection: Connection, statement: Statement, tab: Tab, last: boolean): Promise<Result> {
+async function runStatement(session: Session, pg: Client, connection: Connection, statement: Statement, tab: Tab, last: boolean): Promise<Result> {
   const result: Result = {
     title: statement.text.replace(/\s+/g, " ").slice(0, 100),
-    fields: null, rows: [], bytes: 0, tag: "", notices: [], ms: 0, error: null, more: false, cut: false,
+    sql: statement.text.length <= 100_000 ? statement.text : "",
+    fields: null, rows: [], bytes: 0, tag: "", notices: [], ms: 0, error: null, more: false, cut: false, shortened: false,
   };
   const started = Date.now();
   if (connection.readOnly) {
@@ -228,7 +235,7 @@ async function runStatement(session: Session, pg: Pg, connection: Connection, st
   }
   try {
     const page = await pg.start(statement.text, pageSize());
-    Object.assign(result, { fields: pg.fields, rows: page.rows, bytes: page.bytes, tag: pg.tag ?? "" });
+    Object.assign(result, { fields: pg.fields, rows: page.rows, bytes: page.bytes, tag: pg.tag ?? "", shortened: page.cut.size > 0 });
     result.notices = pg.notices;
     if (page.more && last && onlyReads(statement)) {
       result.more = true;
@@ -273,7 +280,7 @@ async function execute(tab: Tab, connection: Connection, statements: Statement[]
   } catch (error) {
     ok = false;
     const text = tab.stopping ? t("Stopped.", "멈췄어요.") : errorText(error);
-    tab.results.push({ title: t("Connection", "연결"), fields: null, rows: [], bytes: 0, tag: "", notices: [], ms: Date.now() - tab.startedAt, error: text, more: false, cut: false });
+    tab.results.push({ title: t("Connection", "연결"), sql: "", fields: null, rows: [], bytes: 0, tag: "", notices: [], ms: Date.now() - tab.startedAt, error: text, more: false, cut: false, shortened: false });
   } finally {
     session.end();
     tab.running = false;
@@ -323,10 +330,10 @@ async function confirmed(statements: Statement[], connection: Connection): Promi
 }
 
 /** What to run of the SQL: what is selected, or else the statement at the cursor. All without a cursor, as in Baton 0.3.6. */
-function chosen(sql: string, at: CodeSelection | undefined): Statement[] {
-  if (!at) return splitSql(sql);
-  if (at.start < at.end) return splitSql(sql.slice(at.start, at.end)).map((one) => ({ ...one, start: one.start + at.start }));
-  const statements = splitSql(sql);
+function chosen(sql: string, at: CodeSelection | undefined, kind: Kind): Statement[] {
+  if (!at) return splitSql(sql, kind);
+  if (at.start < at.end) return splitSql(sql.slice(at.start, at.end), kind).map((one) => ({ ...one, start: one.start + at.start }));
+  const statements = splitSql(sql, kind);
   const one = statementAt(statements, sql, at.cursor);
   return one ? [one] : [];
 }
@@ -336,7 +343,7 @@ async function run(tab: Tab, sql: unknown, at?: CodeSelection): Promise<void> {
   const connection = connectionOf(tab.connection);
   if (!connection) return;
   if (typeof sql === "string") tab.sql = sql;
-  const statements = chosen(tab.sql, at);
+  const statements = chosen(tab.sql, at, dialectOf(connection).kind);
   if (!statements.length) return baton.ui.toast(t("There is no SQL to run.", "실행할 SQL이 없어요."), { tone: "warn" });
   // Before asking, so that a second click doesn't run it twice.
   tab.running = true;
@@ -358,7 +365,7 @@ baton.commands.on("run", ({ tab, all }, { values, selections }) => run(tabOf(tab
 baton.views.complete?.("sql", async ({ key, params, text, offset }) => {
   await ready;
   const { connection, database } = tabs.get(key) ?? (params as Params);
-  return complete(text, offset, databaseOf(connection, database));
+  return complete(text, offset, databaseOf(connection, database), dialectOf(connectionOf(connection) ?? {}).kind);
 });
 
 baton.commands.on("stop", async ({ tab: key }) => {
@@ -381,6 +388,7 @@ baton.commands.on("more", async ({ tab: key }) => {
     const page = await pg.fetch(Math.min(pageSize(), MAX_ROWS - result.rows.length));
     for (const row of page.rows) result.rows.push(row);
     result.bytes += page.bytes;
+    result.shortened ||= page.cut.size > 0;
     result.more = page.more;
     if (page.more && (result.rows.length >= MAX_ROWS || result.bytes > MAX_BYTES / 2)) Object.assign(result, { more: false, cut: true });
     if (!result.more) await session.settle();
@@ -412,6 +420,30 @@ baton.commands.on("endTransaction", async ({ tab: key, sql }) => {
     session.end();
     await refresh(tab);
   }
+});
+
+baton.commands.on("exportResult", async ({ tab: key }) => {
+  const tab = tabOf(key);
+  const result = tab.results[tab.shown];
+  if (tab.running || !result?.fields?.length) return;
+  const { fields, rows } = result;
+  const partly = result.more || result.cut;
+  const dialect = dialectOf(must(tab.connection));
+  await openExport(`q/${key}`, {
+    name: tab.title,
+    table: tableOf(result.sql, dialect.kind) ?? "result",
+    dialect,
+    note: partly ? t(`only the ${rows.length} rows that were loaded`, `불러온 ${rows.length}행만 넣었어요`) : null,
+    read: async (take) => {
+      // Parts, so that formatting a long result doesn't take all of one turn.
+      for (let at = 0; at < rows.length || at === 0; at += 2_000) {
+        if (!take(fields, rows.slice(at, at + 2_000), result.shortened)) return;
+        await new Promise((resolve) => setTimeout(() => resolve(null)));
+      }
+    },
+    stop: async () => {},
+    done: async () => {},
+  });
 });
 
 baton.commands.on("showResult", async ({ tab: key, index }) => {

@@ -160,14 +160,14 @@ test("keeps a transaction in its tab", async () => {
   const [a, b] = [await openQuery("main"), await openQuery("main")];
   await run(a, "create table tx (a int)");
   let page = await run(a, "begin; insert into tx values (1)");
-  assert.deepEqual(page.toolbar.map((one: any) => one.command), ["run", "run", "saveQuery", "endTransaction", "endTransaction"]);
+  assert.deepEqual(page.toolbar.map((one: any) => one.command), ["run", "run", "saveQuery", "exportResult", "endTransaction", "endTransaction"]);
   assert.deepEqual(cells(await run(b, "select count(*) from tx")), [[0]]);
   await baton.command("endTransaction", { tab: a, sql: "COMMIT" });
   assert.deepEqual(cells(await run(b, "select count(*) from tx")), [[1]]);
   page = await run(a, "begin; select 1/0");
   assert.equal(page.banner.tone, "danger");
   await baton.command("endTransaction", { tab: a, sql: "ROLLBACK" });
-  assert.equal((await query(a)).toolbar.length, 3);
+  assert.equal((await query(a)).toolbar.length, 4, "no Commit and Roll back");
   // An error that only comes when the statement is saved.
   await run(a, "create table late (a int unique deferrable initially deferred); insert into late values (1)");
   page = await run(a, "insert into late values (1)");
@@ -534,6 +534,117 @@ test("tables: many big ones fit", async () => {
   }
   const first = baton.opened.find((one) => one.view === "table" && one.title === "heavy1").key;
   assert.equal((await table(first)).body.button.command, "reloadTable", "the oldest was emptied");
+});
+
+/** The export tab that was opened last, when it is done. */
+const exported = () => until(async () => {
+  const key = baton.opened.findLast((one) => one.view === "export").key;
+  const page = await baton.view("export", key);
+  return page.toolbar[0].command !== "stopExport" && { key, page, text: page.body.second.type === "code" ? (page.body.second.text as string) : undefined };
+}, "the export");
+const reexport = async (values: object) => {
+  await baton.command("makeExport", { tab: baton.opened.findLast((one) => one.view === "export").key }, { format: "csv", header: true, bom: false, ...values });
+  return exported();
+};
+
+test("export: rows of a table in every format", async () => {
+  const query = await openQuery("main");
+  await run(query, `create table exp (id int primary key, name text, price numeric, ok boolean, doc jsonb, big bigint, "a|b" text);
+    insert into exp values (1, 'a,b', 1.50, true, '{"x": [1, 2]}', 9007199254740993, 'x|y'), (2, 'say "hi"', null, false, null, -1, E'two\nlines'),
+      (3, '', 'NaN', null, '"s"', null, ' 김 '), (4, 'not in the filter', 1, true, null, 1, null)`);
+  await open("exp");
+  await filter({ where: "id <= 3" });
+  await baton.command("exportTable", { tab: tableKey() });
+  let { key, page, text } = await exported();
+  assert.equal(text, `id,name,price,ok,doc,big,a|b\n1,"a,b",1.50,t,"{""x"": [1, 2]}",9007199254740993,x|y\n2,"say ""hi""",,f,,-1,"two\nlines"\n3,"",NaN,,"""s""",," 김 "\n`);
+  assert.match(page.banner.text, /^3 rows · .* · with the filter of the table$/);
+  ({ text } = await reexport({ header: false, format: "tsv" }));
+  assert.equal(text!.split("\n")[0], `1\ta,b\t1.50\tt\t"{""x"": [1, 2]}"\t9007199254740993\tx|y`);
+
+  ({ text } = await reexport({ format: "json" }));
+  assert.deepEqual(JSON.parse(text!), [
+    { id: 1, name: "a,b", price: 1.5, ok: true, doc: { x: [1, 2] }, big: 9007199254740992, "a|b": "x|y" },
+    { id: 2, name: 'say "hi"', price: null, ok: false, doc: null, big: -1, "a|b": "two\nlines" },
+    { id: 3, name: "", price: "NaN", ok: null, doc: "s", big: null, "a|b": " 김 " },
+  ]);
+  assert.match(text!, /"big": 9007199254740993/, "big numbers as they are");
+
+  ({ text } = await reexport({ format: "markdown" }));
+  assert.equal(text!.split("\n").slice(0, 3).join("\n"), "| id | name | price | ok | doc | big | a\\|b |\n| ---: | --- | ---: | --- | --- | ---: | --- |\n| 1 | a,b | 1.50 | t | {\"x\": [1, 2]} | 9007199254740993 | x\\|y |");
+
+  // The INSERT statements make the same rows again.
+  ({ text } = await reexport({ format: "sql" }));
+  assert.match(text!, /^INSERT INTO "public"\."exp" \("id", "name", "price", "ok", "doc", "big", "a\|b"\) VALUES\n  \(1, 'a,b', 1\.50, TRUE, /);
+  const rowsOf = async () => JSON.stringify(cells(await run(query, "select e::text from exp e order by id")));
+  const before = await rowsOf();
+  await run(query, `delete from exp where id <= 3; ${text}`);
+  assert.equal(await rowsOf(), before);
+
+  ({ text } = await reexport({ bom: true }));
+  await baton.command("saveExport", { tab: key }, { format: "csv", header: true, bom: true });
+  const path = baton.edited.at(-1)!;
+  assert.match(path, /^db-exports\/exp-\d{8}-\d{6}\.csv$/);
+  assert.equal(baton.files.get(path), `\uFEFF${text}`);
+  assert.match((await exported()).page.banner.text, /saved to db-exports\//);
+});
+
+test("export: as much as fits, never cut values", async () => {
+  const query = await openQuery("main");
+  await run(query, "create table wideexp (id int primary key, t text); insert into wideexp select g, repeat('가', 500) from generate_series(1, 3000) g");
+  await open("wideexp");
+  await baton.command("exportTable", { tab: tableKey() });
+  const { page, text } = await exported();
+  const rows = text!.trimEnd().split("\n").length - 1;
+  assert.ok(rows > 500 && rows < 700, String(rows));
+  assert.ok(Buffer.byteLength(text!) <= 1_000_000);
+  assert.match(page.banner.text, new RegExp(`only the first ${rows} rows fit in 1 MB`));
+
+  await run(query, "insert into wideexp values (0, repeat('x', 300000))");
+  await baton.command("reloadTable", { tab: tableKey() });
+  await table();
+  await baton.command("exportTable", { tab: tableKey() });
+  const failed = await exported();
+  assert.equal(failed.text, undefined);
+  assert.match(failed.page.body.second.text, /over 256 KB/);
+});
+
+test("export: results of a query", async () => {
+  const query = await openQuery("main");
+  await run(query, "create table qexp (n int); insert into qexp select generate_series(1, 700)");
+  await run(query, "select n, n % 2 = 0 as even from public.qexp -- a comment\nwhere n <= 600 order by n");
+  await baton.command("exportResult", { tab: query });
+  let { page, text } = await exported();
+  assert.equal(text!.split("\n").length - 2, 500);
+  assert.match(page.banner.text, /only the 500 rows that were loaded/);
+  ({ text } = await reexport({ format: "sql" }));
+  assert.match(text!, /^INSERT INTO public\.qexp \("n", "even"\) VALUES\n  \(1, FALSE\),/);
+  assert.equal(text!.match(/INSERT INTO/g)!.length, 5);
+  await run(query, "select 1 as a, 2 as a");
+  await baton.command("exportResult", { tab: query });
+  ({ text } = await reexport({ format: "json" }));
+  assert.deepEqual(JSON.parse(text!), [{ a: 1, a_2: 2 }]);
+  ({ text } = await reexport({ format: "sql" }));
+  assert.match(text!, /^INSERT INTO result /);
+});
+
+test("tables: follows foreign keys both ways", async () => {
+  const query = await openQuery("main");
+  await run(query, `create table fkp (a int, b text, name text, primary key (a, b));
+    create table fkc (id int primary key, pa int, pb text, foreign key (pa, pb) references fkp);
+    insert into fkp values (1, 'x''s', 'one'), (2, 'y', 'two'); insert into fkc values (10, 1, 'x''s'), (11, 1, 'x''s'), (12, 2, 'y'), (13, null, null)`);
+  let page = await open("fkc");
+  const labels = (row: number) => page.body.second.rows[row].menu.map((one: any) => one.label);
+  assert.ok(labels(0).includes("Go to fkp (pa, pb)"));
+  assert.ok(!labels(3).some((one: string) => one.startsWith("Go to")), "a NULL refers to nothing");
+  const follow = (row: number, label: string) => baton.command("followKey", page.body.second.rows[row].menu.find((one: any) => one.label === label).args);
+  await follow(0, "Go to fkp (pa, pb)");
+  page = await table();
+  assert.equal(page.title, "fkp");
+  assert.deepEqual(page.body.second.rows.map((row: any) => row.cells), [[1, "x's", "one"]]);
+  assert.equal(typed({ body: page.body.first }).where, `"a" = '1' AND "b" = 'x''s'`);
+  await follow(0, "Rows of fkc that refer to it");
+  page = await table();
+  assert.deepEqual(page.body.second.rows.map((row: any) => row.cells[0]), [10, 11]);
 });
 
 test("shows the tree", async () => {

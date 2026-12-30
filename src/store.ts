@@ -1,16 +1,22 @@
 // What is kept between runs. Passwords are not here but in `baton.secrets`.
 
+import type { Kind } from "./driver.ts";
 import { mayHoldPassword } from "./sql.ts";
 
 export interface Connection {
   id: string;
+  /** PostgreSQL if missing: connections saved before there was MySQL. */
+  kind?: Kind;
   name: string;
   host: string;
   port: number;
   user: string;
   database: string;
-  /** `auto`: encrypted unless the server is on this computer. `off`: the user chose to do without. */
-  tls: "auto" | "on" | "off";
+  /**
+   * `auto`: encrypted unless the server is on this computer. `noverify`: encrypted, but anyone could pretend to be the server.
+   * `off`: the user chose to do without.
+   */
+  tls: "auto" | "on" | "noverify" | "off";
   /** PEM of the certificate authority; the system's are used without it. */
   ca: string;
   servername: string;

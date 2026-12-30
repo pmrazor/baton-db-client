@@ -1,7 +1,10 @@
 // The open connections: one for each query tab, so that a transaction stays in its tab.
 
+import { dialectOf, dialects } from "./dialect.ts";
+import type { Client, ConnectOptions } from "./driver.ts";
 import { t } from "./i18n.ts";
-import { type ConnectOptions, Pg } from "./pg.ts";
+import { My } from "./mysql.ts";
+import { Pg } from "./pg.ts";
 import type { Connection } from "./store.ts";
 
 /** Baton allows 16 sockets; canceling needs one too. */
@@ -19,22 +22,29 @@ export const isExposed = (connection: Connection): boolean => connection.tls ===
 export const secretName = (connection: string): string => `password-${connection}`;
 
 export function connectOptions(connection: Connection, database: string, signal?: AbortSignal): ConnectOptions {
-  const encrypt = connection.tls === "on" || (connection.tls === "auto" && !isLocal(connection.host));
+  const encrypt = connection.tls === "on" || connection.tls === "noverify" || (connection.tls === "auto" && !isLocal(connection.host));
   return {
     host: connection.host,
     port: connection.port,
     user: connection.user,
     database,
-    tls: encrypt ? { ca: connection.ca || undefined, servername: connection.servername || undefined } : null,
+    tls: encrypt ? { ca: connection.ca || undefined, servername: connection.servername || undefined, verify: connection.tls !== "noverify" } : null,
     plainPassword: encrypt || isLocal(connection.host),
     password: () => baton.secrets.get(secretName(connection.id)),
+    readOnly: connection.readOnly,
     signal,
   };
 }
 
+/** Opens a connection to the database of the connection's kind. */
+export function connect(connection: Connection, database: string, signal?: AbortSignal): Promise<Client> {
+  const options = connectOptions(connection, database, signal);
+  return dialectOf(connection).kind === "mysql" ? My.connect(options) : Pg.connect(options);
+}
+
 export class Session {
   readonly connection: string;
-  pg: Pg | null = null;
+  pg: Client | null = null;
   /** Something uses it now. */
   busy = false;
   usedAt = Date.now();
@@ -64,7 +74,7 @@ export class Session {
   }
 
   /** The connection, opened if needed. Fails if a transaction was open and is gone. */
-  async open(connection: Connection, database: string): Promise<Pg> {
+  async open(connection: Connection, database: string): Promise<Client> {
     await this.canceling;
     const old = this.pg;
     if (old && !old.closed) {
@@ -72,7 +82,7 @@ export class Session {
       // The server or something in between may have dropped it meanwhile.
       const timer = setTimeout(() => old.close(), 5_000);
       try {
-        if (!this.openResult) await old.sync();
+        if (!this.openResult) await old.ping();
         return old;
       } catch {
         old.close();
@@ -92,16 +102,18 @@ export class Session {
     makeRoom();
     this.connecting = new AbortController();
     try {
-      this.pg = await Pg.connect(connectOptions(connection, database, this.connecting.signal));
+      this.pg = await connect(connection, database, this.connecting.signal);
       return this.pg;
     } finally {
       this.connecting = null;
     }
   }
 
-  /** In a read-only connection the server itself refuses changes. */
-  async beginReadOnly(pg: Pg): Promise<void> {
-    await pg.run("BEGIN READ ONLY");
+  /** In a read-only connection the server itself refuses changes. MySQL's connection is read-only as a whole. */
+  async beginReadOnly(pg: Client): Promise<void> {
+    const sql = dialects[pg.kind].beginReadOnly;
+    if (!sql) return;
+    await pg.run(sql);
     this.wrapped = true;
   }
 
@@ -119,7 +131,7 @@ export class Session {
   }
 
   /** Does `work` alone, in a read-only transaction if the connection is one. */
-  async use<T>(connection: Connection, database: string, work: (pg: Pg) => Promise<T>): Promise<T> {
+  async use<T>(connection: Connection, database: string, work: (pg: Client) => Promise<T>): Promise<T> {
     if (this.busy) throw new Error(t("Something is still running in this tab.", "이 탭에서 아직 실행 중인 작업이 있어요."));
     this.begin();
     try {
