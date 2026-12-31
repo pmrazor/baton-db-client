@@ -415,6 +415,34 @@ test("tables: edits a row and only what was changed", async () => {
   assert.equal(await rowText(2), second, "the other row was never touched");
 });
 
+test("tables: edits cells", async () => {
+  const query = await openQuery("main");
+  await run(query, `create table cells (id int primary key, name varchar(10) not null, ok boolean, num numeric(6,2), doc jsonb, tags text[], raw bytea, at timestamptz);
+    insert into cells values (1, 'a', true, 1.5, '{"a": 1}', '{x}', '\\x01', '2020-01-02 03:04:05+00'), (2, 'b', null, null, null, null, null, null)`);
+  await open("cells");
+  const now = async () => cells(await run(query, "select name, ok, num, doc, tags, raw, at = '2021-01-01' from cells where id = 1"))[0];
+  for (const [column, value] of [[1, "it's"], [2, "false"], [3, "2"], [4, '{"b":2}'], [5, "{y,z}"], [6, "\\x02"], [7, "2021-01-01"]] as [number, string][]) await baton.edit(await table(), 0, column, value);
+  assert.deepEqual(await now(), ["it's", false, "2.00", '{"b": 2}', "{y,z}", "\\x02", true]);
+  assert.deepEqual((await table()).body.second.rows[0].cells.slice(0, 6), [1, "it's", false, "2.00", '{"b": 2}', "{y,z}"], "as the server writes them");
+  await baton.edit(await table(), 0, 2, null);
+  assert.equal((await now())[1], null);
+  await assert.rejects(baton.edit(await table(), 0, 1, "much too long for it"), /value too long/);
+  await assert.rejects(baton.edit(await table(), 0, 3, "x"), /invalid input syntax/);
+  await run(query, "update cells set name = 'theirs' where id = 1");
+  await assert.rejects(baton.edit(await table(), 0, 1, "mine"), /someone changed/);
+  assert.equal((await now())[0], "theirs");
+
+  // Asks first when the user wants that; without a yes, nothing is changed.
+  baton.set({ confirmCells: true });
+  await baton.command("reloadTable", { tab: tableKey() });
+  baton.confirm = false;
+  await baton.edit(await table(), 0, 1, "no");
+  assert.match(baton.asked.at(-1).text, /UPDATE "public"\."cells"\nSET "name" = 'no'/);
+  assert.equal((await now())[0], "theirs");
+  baton.confirm = true;
+  baton.set({ confirmCells: false });
+});
+
 test("tables: never overwrites what someone else changed", async () => {
   const query = await openQuery("main");
   await run(query, "create table shared (id int primary key, a text, b text); insert into shared values (1, 'old', 'b'), (2, 'x', 'y')");
@@ -582,10 +610,10 @@ test("export: rows of a table in every format", async () => {
 
   ({ text } = await reexport({ bom: true }));
   await baton.command("saveExport", { tab: key }, { format: "csv", header: true, bom: true });
-  const path = baton.edited.at(-1)!;
-  assert.match(path, /^db-exports\/exp-\d{8}-\d{6}\.csv$/);
-  assert.equal(baton.files.get(path), `\uFEFF${text}`);
-  assert.match((await exported()).page.banner.text, /saved to db-exports\//);
+  assert.match((await exported()).page.banner.text, /saved to exp-/);
+  const [[name, content]] = [...baton.saved];
+  assert.match(name, /^exp-\d{8}-\d{6}\.csv$/);
+  assert.equal(content, `\uFEFF${text}`);
 });
 
 test("export: as much as fits, never cut values", async () => {
@@ -593,11 +621,18 @@ test("export: as much as fits, never cut values", async () => {
   await run(query, "create table wideexp (id int primary key, t text); insert into wideexp select g, repeat('가', 500) from generate_series(1, 3000) g");
   await open("wideexp");
   await baton.command("exportTable", { tab: tableKey() });
-  const { page, text } = await exported();
+  const { key, page, text } = await exported();
   const rows = text!.trimEnd().split("\n").length - 1;
   assert.ok(rows > 500 && rows < 700, String(rows));
   assert.ok(Buffer.byteLength(text!) <= 1_000_000);
-  assert.match(page.banner.text, new RegExp(`only the first ${rows} rows fit in 1 MB`));
+  assert.match(page.banner.text, new RegExp(`shows the first ${rows} rows`));
+  // The file has them all.
+  baton.saved.clear();
+  await baton.command("saveExport", { tab: key }, { format: "csv", header: true, bom: false });
+  await exported();
+  const [content] = [...baton.saved.values()];
+  assert.equal(content.trimEnd().split("\n").length, 3_001);
+  assert.ok(content.startsWith(text!), "it goes on where the preview ends");
 
   await run(query, "insert into wideexp values (0, repeat('x', 300000))");
   await baton.command("reloadTable", { tab: tableKey() });

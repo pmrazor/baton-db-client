@@ -4,6 +4,7 @@ import { dialects, tableName as nameOf } from "./dialect.ts";
 import type { Client, Value } from "./driver.ts";
 import type { EditColumn } from "./edit.ts";
 import { readMysqlStructure } from "./mysql-schema.ts";
+import { readSqliteStructure } from "./sqlite-schema.ts";
 
 const { quoteName, quoteValue } = dialects.postgres;
 const tableName = (schema: string, name: string): string => nameOf(dialects.postgres, schema, name);
@@ -17,6 +18,8 @@ export interface FullColumn extends EditColumn {
   comment: string | null;
   /** Its place in the primary key, counted from 1. */
   key: number | null;
+  /** SQLite's `rowid`: no column of the table, but it finds a row again where there is no key. */
+  implicit?: boolean;
 }
 
 export interface Constraint {
@@ -53,6 +56,7 @@ export interface Structure {
 
 export async function readStructure(pg: Client, schema: string, name: string): Promise<Structure | null> {
   if (pg.kind === "mysql") return readMysqlStructure(pg, schema, name);
+  if (pg.kind === "sqlite") return readSqliteStructure(pg, schema, name);
   const major = Number.parseInt(pg.version, 10) || 0;
   const [found] = await pg.run(`
     SELECT c.oid, c.relkind, obj_description(c.oid, 'pg_class'),

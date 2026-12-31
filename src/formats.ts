@@ -10,8 +10,8 @@ export type Format = (typeof FORMATS)[number];
 export const extensionOf: Record<Format, string> = { csv: "csv", tsv: "tsv", json: "json", sql: "sql", markdown: "md" };
 export const languageOf: Record<Format, string | undefined> = { csv: undefined, tsv: undefined, json: "json", sql: "sql", markdown: "markdown" };
 
-/** Baton writes files of up to 1 MB. */
-export const MAX_BYTES = 1_000_000;
+/** A view shows a text of up to 1,000,000 characters; a file has no such limit. Leaves room for the end. */
+export const MAX_PREVIEW = 999_000;
 /** `bytea`, and MySQL's bytes, which are shown as `0x…`. */
 const BYTES = 17;
 /** Rows in one INSERT. */
@@ -118,5 +118,5 @@ export function fileName(name: string, format: Format, now: Date): string {
   const two = (n: number): string => String(n).padStart(2, "0");
   const stamp = `${now.getFullYear()}${two(now.getMonth() + 1)}${two(now.getDate())}-${two(now.getHours())}${two(now.getMinutes())}${two(now.getSeconds())}`;
   const safe = [...name.replace(/[\\/:*?"<>|\p{Cc}]/gu, "_").trim()].slice(0, 60).join("").replace(/^\.+/, "_") || "export";
-  return `db-exports/${safe}-${stamp}.${extensionOf[format]}`;
+  return `${safe}-${stamp}.${extensionOf[format]}`;
 }

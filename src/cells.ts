@@ -21,7 +21,8 @@ function toCell(value: Value, type: number, limit: number): Cell {
   return value.length > limit ? `${value.slice(0, limit)}…` : value;
 }
 
-export function tableBody(fields: Field[], rows: Value[][], more: (row: number) => Partial<TableRow>): TableBody {
+/** `columns`: more about each column, such as whether it can be edited. */
+export function tableBody(fields: Field[], rows: Value[][], more: (row: number) => Partial<TableRow>, columns: (column: number) => Partial<Column> = () => ({})): TableBody {
   const shown = Math.min(fields.length, MAX_COLUMNS);
   // Shorter texts, until all of it fits in one message.
   let limit = 1_000;
@@ -33,7 +34,7 @@ export function tableBody(fields: Field[], rows: Value[][], more: (row: number) 
   while (limit > 30 && size() > MAX_VIEW_CHARS) limit = Math.floor(limit / 2);
   return {
     type: "table",
-    columns: fields.slice(0, shown).map((field) => ({ title: field.name, align: NUMBERS.includes(field.type) ? "right" : "left" })),
+    columns: fields.slice(0, shown).map((field, i) => ({ title: field.name, align: NUMBERS.includes(field.type) ? "right" : "left", ...columns(i) })),
     rows: rows.map((row, i) => ({ id: String(i), cells: row.slice(0, shown).map((value, column) => toCell(value, fields[column].type, limit)), ...more(i) })),
   };
 }

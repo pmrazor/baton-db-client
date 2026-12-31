@@ -284,9 +284,23 @@ test("mysql: the tree, filters and edits", async () => {
   assert.deepEqual(page.body.second.rows.map((row: any) => row.cells), [["0x00ff", "a", "0x01"], ["0x0100", "b", null]]);
   await baton.command("editRow", { tab: tableKey(), row: 0 });
   record = await baton.view("record", tableKey());
-  assert.match(JSON.stringify(record.body.fields), /bytes can't be edited here/);
+  assert.match(JSON.stringify(record.body.fields), /bytes and columns without a type can't be edited here/);
   await baton.command("saveRow", { tab: tableKey() }, { ...typed(record), v1: "z" });
   assert.deepEqual(cells(await run(key, "SELECT HEX(id), v FROM keyed ORDER BY id")), [["00FF", "z"], ["0100", "b"]]);
+});
+
+test("mysql: edits cells", async () => {
+  const key = await openQuery("shop");
+  await run(key, "CREATE TABLE cells (id int PRIMARY KEY, name varchar(20) NOT NULL, n decimal(6,2), b varbinary(4), born date); INSERT INTO cells VALUES (1, 'Kim', 1.5, X'01', '2020-01-02')");
+  const page = await open("cells");
+  assert.deepEqual(page.body.second.columns.map((one: any) => Boolean(one.editable)), [true, true, true, false, true]);
+  await baton.edit(page, 0, 1, "KIM \\ it's");
+  await baton.edit(await table(), 0, 2, "2");
+  await baton.edit(await table(), 0, 4, null);
+  assert.deepEqual((await table()).body.second.rows[0].cells, [1, "KIM \\ it's", "2.00", "0x01", null]);
+  assert.deepEqual(cells(await run(key, "SELECT name, n, born FROM cells")), [["KIM \\ it's", "2.00", null]]);
+  await run(key, "UPDATE cells SET name = 'theirs'");
+  await assert.rejects(baton.edit(await table(), 0, 1, "mine"), /someone changed/);
 });
 
 test("mysql: structure, foreign keys and exports", async () => {

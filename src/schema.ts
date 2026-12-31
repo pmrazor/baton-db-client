@@ -2,6 +2,7 @@
 
 import type { Client } from "./driver.ts";
 import { readMysqlColumns, readMysqlDatabase } from "./mysql-schema.ts";
+import { readSqliteColumns, readSqliteDatabase } from "./sqlite-schema.ts";
 
 export interface Column {
   name: string;
@@ -29,7 +30,7 @@ export interface Schema {
 export interface Database {
   /** The name and version of the server. */
   version: string;
-  /** The schema that names without one are looked up in first: `public`, or MySQL's current database. */
+  /** The schema that names without one are looked up in first: `public`, MySQL's current database, or SQLite's `main`. */
   home: string;
   others: string[];
   schemas: Schema[];
@@ -60,6 +61,7 @@ const SHOWN = `c.relkind IN ('r', 'p', 'v', 'm', 'f') AND NOT c.relispartition`;
 
 export async function readDatabase(pg: Client): Promise<Database> {
   if (pg.kind === "mysql") return readMysqlDatabase(pg);
+  if (pg.kind === "sqlite") return readSqliteDatabase(pg);
   const others = await pg.run(
     "SELECT datname FROM pg_database WHERE datallowconn AND NOT datistemplate AND datname <> current_database() ORDER BY 1 LIMIT 500",
   );
@@ -97,5 +99,6 @@ export async function readDatabase(pg: Client): Promise<Database> {
 
 export async function readColumns(pg: Client, oid: string): Promise<Column[]> {
   if (pg.kind === "mysql") return readMysqlColumns(pg, oid);
+  if (pg.kind === "sqlite") return readSqliteColumns(pg, oid);
   return (await pg.run(columnsOf(`a.attrelid = ${Number(oid)}`))).map(toColumn);
 }

@@ -1,6 +1,6 @@
 // What the views use of a connection, whatever the database. Each database has a file of its own that does it.
 
-export type Kind = "postgres" | "mysql";
+export type Kind = "postgres" | "mysql" | "sqlite";
 
 export interface Address {
   host: string;
@@ -38,6 +38,8 @@ export interface Page {
   more: boolean;
   /** The columns with a value that was too long to keep whole. */
   cut: Set<number>;
+  /** SQLite: the columns with bytes in some of these rows, whatever their type says. */
+  blobs?: Set<number>;
 }
 
 /** Idle, in a transaction, or in one that failed. */

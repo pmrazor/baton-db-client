@@ -198,8 +198,8 @@ test("writes rows in each format", () => {
 
 test("names files and counts bytes", () => {
   assert.equal(utf8Length("aé김😀"), 1 + 2 + 3 + 4);
-  assert.equal(fileName('../a/b:c*"', "markdown", new Date(2026, 0, 2, 3, 4, 5)), "db-exports/__a_b_c__-20260102-030405.md");
-  assert.equal(fileName("  ", "csv", new Date(2026, 11, 31, 23, 59, 59)), "db-exports/export-20261231-235959.csv");
+  assert.equal(fileName('../a/b:c*"', "markdown", new Date(2026, 0, 2, 3, 4, 5)), "__a_b_c__-20260102-030405.md");
+  assert.equal(fileName("  ", "csv", new Date(2026, 11, 31, 23, 59, 59)), "export-20261231-235959.csv");
 });
 
 test("finds the table of a simple query", () => {
@@ -290,4 +290,24 @@ test("completes MySQL names", () => {
   assert.deepEqual(labels("select * from Orders o where o.")?.map((one) => one.insert), ["`order id`"]);
   assert.equal(complete("select # note", 13, database, "mysql"), null, "in a comment");
   assert.ok(complete("select ", 7, database, "mysql")!.some((one) => one.label === "group_concat"));
+});
+
+test("writes SQL for SQLite", () => {
+  const lite = dialects.sqlite;
+  assert.equal(lite.quoteName('a"b'), '"a""b"');
+  assert.equal(lite.quoteValue("it's \\ x"), "'it''s \\ x'");
+  assert.equal(lite.quoteValue("a\0b"), "CAST(X'610062' AS TEXT)");
+  assert.deepEqual([lite.quoteValue("0x00FF", true), lite.quoteValue("0x00FF"), lite.quoteValue("5", true), lite.quoteValue("5"), lite.quoteValue("five", true)], ["X'00FF'", "'0x00FF'", "5", "'5'", "'five'"]);
+  assert.equal(condition(lite, "a", "contains", "50%!'"), `CAST("a" AS TEXT) LIKE '%50!%!!''%' ESCAPE '!'`);
+  assert.equal(updateSql(lite, "t", [{ column: "r", before: "1", after: "2" }], [["id", "7"]]), `UPDATE t\nSET "r" = '2'\nWHERE "id" = '7'\n  AND (CAST("r" AS TEXT) = '1' COLLATE BINARY OR typeof("r") = 'real' AND "r" = 1)`);
+  assert.equal(deleteSql(lite, "t", [["rowid", "7"]], [["a", null], ["b", "x"]]), `DELETE FROM t\nWHERE "rowid" = '7'\n  AND "a" IS NULL\n  AND CAST("b" AS TEXT) = 'x' COLLATE BINARY`);
+});
+
+test("splits SQLite like its own shell", () => {
+  const split = (sql: string) => splitSql(sql, "sqlite").map((one) => one.text);
+  const trigger = "create temp trigger if not exists tr after insert on t begin insert into u values (1); select case when 1 then 2 end; end";
+  assert.deepEqual(split(`${trigger}; x`), [trigger, "x"]);
+  assert.deepEqual(split("begin; insert into t values ('\\'); end; x"), ["begin", "insert into t values ('\\')", "end", "x"]);
+  assert.deepEqual(split("select [a;b], `c;``d`, \"e;\", $$; x -- ; y\n; /* /* ; */ z"), ["select [a;b], `c;``d`, \"e;\", $$", "x", "z"]);
+  assert.equal(tableOf("select * from [my table] where a", "sqlite"), "[my table]");
 });

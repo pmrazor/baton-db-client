@@ -1,14 +1,17 @@
 // The open connections: one for each query tab, so that a transaction stays in its tab.
 
 import { dialectOf, dialects } from "./dialect.ts";
-import type { Client, ConnectOptions } from "./driver.ts";
+import type { Client, ConnectOptions, Kind } from "./driver.ts";
 import { t } from "./i18n.ts";
 import { My } from "./mysql.ts";
 import { Pg } from "./pg.ts";
+import { Lite } from "./sqlite.ts";
 import type { Connection } from "./store.ts";
 
 /** Baton allows 16 sockets; canceling needs one too. */
 const MAX_OPEN = 12;
+/** And 8 SQLite files; the side bar and a test in the form need one too. */
+const MAX_FILES = 6;
 const IDLE = 5 * 60_000;
 const IDLE_IN_TRANSACTION = 30 * 60_000;
 /** An open result keeps its tables from being changed, so it isn't kept for long. */
@@ -38,6 +41,10 @@ export function connectOptions(connection: Connection, database: string, signal?
 
 /** Opens a connection to the database of the connection's kind. */
 export function connect(connection: Connection, database: string, signal?: AbortSignal): Promise<Client> {
+  if (connection.kind === "sqlite") {
+    if (!connection.file) return Promise.reject(new Error(t("Choose the file of this connection first.", "연결 수정에서 파일을 먼저 골라 주세요.")));
+    return Lite.connect(connection.file.id, connection.readOnly, signal);
+  }
   const options = connectOptions(connection, database, signal);
   return dialectOf(connection).kind === "mysql" ? My.connect(options) : Pg.connect(options);
 }
@@ -99,7 +106,7 @@ export class Session {
         t("The connection was lost, and with it the open transaction. Nothing was run.", "연결이 끊겨 진행 중이던 트랜잭션이 사라졌어요. 이번 쿼리는 실행하지 않았어요."),
       );
     }
-    makeRoom();
+    makeRoom(dialectOf(connection).kind);
     this.connecting = new AbortController();
     try {
       this.pg = await connect(connection, database, this.connecting.signal);
@@ -109,7 +116,7 @@ export class Session {
     }
   }
 
-  /** In a read-only connection the server itself refuses changes. MySQL's connection is read-only as a whole. */
+  /** In a read-only connection the server itself refuses changes. MySQL's connection and SQLite's file are read-only as a whole. */
   async beginReadOnly(pg: Client): Promise<void> {
     const sql = dialects[pg.kind].beginReadOnly;
     if (!sql) return;
@@ -205,15 +212,16 @@ export function closeSessions(connection: string): void {
 
 const open = (): Session[] => [...sessions.values()].filter((one) => one.pg && !one.pg.closed);
 
-function makeRoom(): void {
-  const all = open();
-  if (all.length < MAX_OPEN) return;
+function makeRoom(kind: Kind): void {
+  const files = kind === "sqlite";
+  const all = open().filter((one) => (one.pg?.kind === "sqlite") === files);
+  if (all.length < (files ? MAX_FILES : MAX_OPEN)) return;
   const oldest = all.filter((one) => !one.busy && one.pg?.status === "I" && !one.openResult).sort((a, b) => a.usedAt - b.usedAt)[0];
   if (!oldest) throw new Error(t("Too many connections are in use. Finish one first.", "사용 중인 연결이 너무 많아요. 하나를 먼저 끝내 주세요."));
   oldest.close();
 }
 
-// Nobody tells an extension that a tab was closed, so connections that aren't used are closed here.
+// A tab can stay open for days: connections that aren't used are closed here.
 setInterval(() => {
   for (const session of open()) {
     if (session.busy) continue;

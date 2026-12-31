@@ -4,6 +4,7 @@
 import { type Client, type ConnectOptions, DbError, type Field, type Page, PasswordNeeded, type Status, type Value } from "./driver.ts";
 import { t } from "./i18n.ts";
 import { encryptedPassword, nativePassword, plainPassword, sha2Password } from "./mysql-auth.ts";
+import { tagOf } from "./sql.ts";
 
 /** What MySQL says went wrong. */
 export class MyError extends DbError {
@@ -281,14 +282,6 @@ function readRow(body: Uint8Array, columns: Column[], maxCell: number, cut: Set<
     while (end > 0 && (bytes[end] & 0xc0) === 0x80) end -= 1;
     return `${decoder.decode(bytes.subarray(0, end))}… (${t(`${length} bytes in all`, `모두 ${length}바이트`)})`;
   });
-}
-
-/** What PostgreSQL would say it did, such as `UPDATE 2` or `CREATE TABLE`. */
-function tagOf(sql: string, affected: number | null): string {
-  const words = sql.replace(/^(\s|\/\*[^]*?\*\/|(#|-- )[^\n]*)+/, "").split(/[^A-Za-z]+/, 2).map((word) => word.toUpperCase());
-  if (["INSERT", "UPDATE", "DELETE", "REPLACE"].includes(words[0])) return `${words[0]} ${affected ?? 0}`;
-  if (["CREATE", "DROP", "ALTER", "TRUNCATE", "RENAME"].includes(words[0]) && words[1]) return `${words[0]} ${words[1]}`;
-  return words[0] || "OK";
 }
 
 export class My implements Client {

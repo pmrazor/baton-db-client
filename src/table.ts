@@ -40,6 +40,10 @@ interface Tab extends Params {
   rows: Value[][];
   bytes: number;
   more: boolean;
+  /** Columns with bytes in some rows, though their type doesn't say so. */
+  blobs: Set<number>;
+  /** Counts up when the rows are read anew: a cell that was opened before is of another row then. */
+  generation: number;
   filter: Filter;
   /** Counts up to put the filter into the form anew. */
   version: number;
@@ -82,7 +86,7 @@ const refresh = (tab: Tab): Promise<void> => baton.views.refresh("table", tab.ke
 function makeTab(key: string, params: Params): Tab {
   const { connection, database, schema, name } = params;
   const tab: Tab = {
-    key, connection, database, schema, name, about: null, fields: [], rows: [], bytes: 0, more: false, filter: noFilter(), version: 0,
+    key, connection, database, schema, name, about: null, fields: [], rows: [], bytes: 0, more: false, blobs: new Set(), generation: 0, filter: noFilter(), version: 0,
     mode: params.structure ? "structure" : "rows", state: "new", stopping: false, error: null, usedAt: Date.now(),
   };
   tabs.set(key, tab);
@@ -106,7 +110,7 @@ const dialectFor = (tab: Tab): Dialect => dialectOf(connectionFor(tab));
 const nameFor = (tab: Tab): string => tableName(dialectFor(tab), tab.schema, tab.name);
 
 const describe = (error: unknown): string =>
-  error instanceof DbError ? [`${error.code}: ${error.message}`, error.detail, error.hint].filter(Boolean).join(" · ") : errorText(error);
+  error instanceof DbError ? [[error.code, error.message].filter(Boolean).join(": "), error.detail, error.hint].filter(Boolean).join(" · ") : errorText(error);
 
 /** Uses the connection of the tab. */
 const use = <T>(tab: Tab, work: (pg: Client) => Promise<T>): Promise<T> => {
@@ -119,7 +123,7 @@ const use = <T>(tab: Tab, work: (pg: Client) => Promise<T>): Promise<T> => {
 
 const pageSize = (): number => Math.round(baton.settings.get("pageSize") ?? 500);
 
-function rowsSql(tab: Tab, about: Structure, limit: number | null, offset: number): string {
+function rowsSql(tab: Tab, about: Structure, limit: number | null, offset: number, columns = about.columns): string {
   const { column, operator, value, where, order, descending } = tab.filter;
   const dialect = dialectFor(tab);
   const quoteName = dialect.quoteName;
@@ -130,7 +134,7 @@ function rowsSql(tab: Tab, about: Structure, limit: number | null, offset: numbe
   // By the key too, or rows could come twice or never on the next page.
   const sorted = [...(order ? [`${quoteName(order)}${descending ? " DESC" : ""}`] : []), ...keyOf(about).filter((one) => one.name !== order).map((one) => quoteName(one.name))];
   return [
-    `SELECT ${about.columns.map((one) => quoteName(one.name)).join(", ") || "*"}`,
+    `SELECT ${columns.map((one) => quoteName(one.name)).join(", ") || "*"}`,
     `FROM ${nameFor(tab)}`,
     ...(conditions.length ? [`WHERE ${conditions.join("\n  AND ")}`] : []),
     ...(sorted.length ? [`ORDER BY ${sorted.join(", ")}`] : []),
@@ -161,6 +165,8 @@ async function load(tab: Tab, next = false): Promise<void> {
       // A new list: a row of the old one may be open in its own tab.
       tab.rows = next ? [...tab.rows, ...page.rows] : page.rows;
       tab.bytes = (next ? tab.bytes : 0) + page.bytes;
+      tab.blobs = new Set([...(next ? tab.blobs : []), ...(page.blobs ?? [])]);
+      if (!next) tab.generation += 1;
       tab.more = more && tab.rows.length < MAX_ROWS && tab.bytes < MAX_TAB_BYTES;
     });
   } catch (error) {
@@ -241,6 +247,7 @@ function rowsBody(tab: Tab, connection: Connection, about: Structure): Body {
       ...tableBody(tab.fields, tab.rows, (row) => {
         const args = { tab: tab.key, row };
         return {
+          id: `${tab.generation}/${row}`,
           command: { command: editable ? "editRow" : "viewRow", args },
           menu: menus
             ? [
@@ -255,12 +262,15 @@ function rowsBody(tab: Tab, connection: Connection, about: Structure): Body {
               ]
             : undefined,
         };
-      }),
+      }, (i) => (editable && canEditCells(tab, about.columns[i], i) ? { editable: true, nullable: !about.columns[i].notNull } : {})),
+      edit: editable ? { command: "editCell", args: { tab: tab.key } } : undefined,
       more: tab.more ? { label: t("Load more rows", "행 더 불러오기"), command: "moreRows", args: { tab: tab.key } } : undefined,
       empty: t("No rows.", "행이 없어요."),
     },
   };
 }
+
+const canEditCells = (tab: Tab, column: FullColumn, i: number): boolean => !column.fixed && !column.binary && !tab.blobs.has(i);
 
 /** Go to the rows that a row refers to with a foreign key, and to those that refer to it. */
 function keyButtons(tab: Tab, about: Structure, row: number): Button[] {
@@ -449,18 +459,27 @@ baton.commands.on("exportTable", async ({ tab: key }) => {
   // A connection of its own, so that the tab can go on loading and editing.
   const session = `export/${key}`;
   const filtered = tab.filter.where.trim() !== "" || (tab.filter.column !== "" && (tab.filter.value !== "" || tab.filter.operator.startsWith("is ")));
-  const sql = rowsSql(tab, about, null, 0);
+  const dialect = dialectFor(tab);
+  const sql = rowsSql(tab, about, null, 0, about.columns.filter((one) => !one.implicit));
   await openExport(`t/${key}`, {
     name: tab.name,
     table: nameFor(tab),
-    dialect: dialectFor(tab),
+    dialect,
     note: filtered ? t("with the filter of the table", "테이블의 필터를 적용했어요") : null,
     read: (take) => {
       const connection = connectionFor(tab);
       return withPassword(connection, () =>
         sessionOf(session, tab.connection).use(connection, tab.database, async (pg) => {
-          let page = await pg.start(sql, 500);
-          while (take(pg.fields ?? [], page.rows, page.cut.size > 0) && page.more) page = await pg.fetch(1_000);
+          if (dialect.beginExport) await pg.run(dialect.beginExport);
+          try {
+            let page = await pg.start(sql, 500);
+            while ((await take(pg.fields ?? [], page.rows, page.cut.size > 0)) && page.more) page = await pg.fetch(1_000);
+          } finally {
+            if (dialect.beginExport && !pg.closed) {
+              await pg.finish();
+              await pg.run("COMMIT");
+            }
+          }
         }),
       );
     },
@@ -524,7 +543,7 @@ baton.commands.on("editRow", async ({ tab: key, row }) => {
     return found;
   });
   if (page.rows.length !== 1) throw new Error(t("This row doesn't exist anymore. Reload the table.", "더 이상 없는 행이에요. 테이블을 새로고침해 주세요."));
-  await openRecord(tab, { about, before: page.rows[0], cut: page.cut });
+  await openRecord(tab, { about, before: page.rows[0], cut: new Set([...page.cut, ...(page.blobs ?? [])]) });
 });
 
 /** Whether the value of a column can be typed. */
@@ -540,7 +559,7 @@ function columnField(record: Record_, column: FullColumn, i: number): Field_ {
     const why = column.fixed
       ? t("set by the server", "서버가 정하는 값이에요")
       : column.binary
-        ? t("bytes can't be edited here", "바이너리 값은 여기서 수정할 수 없어요")
+        ? t("bytes and columns without a type can't be edited here", "바이너리 값이나 타입이 없는 컬럼은 여기서 수정할 수 없어요")
         : t("too long to edit here", "너무 길어서 여기서는 수정할 수 없어요");
     return { type: "note", text: `${label}: ${value === null ? "" : `${value.slice(0, 100)} `}(${why})`, tone: "muted" };
   }
@@ -682,10 +701,52 @@ baton.commands.on("saveRow", async ({ tab: key }, { values }) => {
   }
 });
 
-async function remove(tab: Tab, about: Structure, key: KeyPart[]): Promise<boolean> {
+/** A cell that was changed in the table itself. Without asking, unless the user wants that: only this value is changed, and only if it is still the same. */
+baton.commands.on("editCell", async ({ tab: key }, { edit }) => {
+  const tab = tabOf(key);
+  const about = editable(tab);
+  const again = (): Error => new Error(t("The table was reloaded meanwhile. Edit the cell again.", "그 사이에 테이블을 새로 불러왔어요. 셀을 다시 수정해 주세요."));
+  if (!edit) return;
+  const [generation, row] = edit.row.split("/").map(Number);
+  const [column, before] = [about.columns[edit.column], tab.rows[row]];
+  if (generation !== tab.generation || !column || !before || tab.state === "loading") throw again();
+  if (!canEditCells(tab, column, edit.column)) throw new Error(t("This value can't be edited here.", "여기서 수정할 수 없는 값이에요."));
+  const old = before[edit.column];
+  // Long values are shown cut off, and what was typed would replace all of it.
+  if (typeof edit.old === "string" && old !== edit.old) throw new Error(t("This value is too long to edit here. Choose Edit… in the menu of the row.", "여기서 수정하기에는 너무 긴 값이에요. 행을 우클릭해서 '수정…'을 눌러 주세요."));
+  const after = edit.value === null ? null : typedValue(column, old, edit.value, undefined);
+  if (after === old) return refresh(tab);
+  const dialect = dialectFor(tab);
+  const where = rowKey(tab, about, row);
+  const sql = updateSql(dialect, nameFor(tab), [{ column: column.name, before: old, after }], where);
+  if (baton.settings.get("confirmCells") && !(await agreed(tab, t(`Change this row of ${tab.name}?`, `${tab.name}의 행을 수정할까요?`), sql, t("Save", "저장"), false))) {
+    // The old value comes back.
+    return refresh(tab);
+  }
+  try {
+    await changeOne(tab, sql);
+  } catch (error) {
+    throw new Error(describe(error));
+  }
+  // The server may have written it another way, or changed more with a trigger.
+  const key_ = where.map(([name, value, binary]): KeyPart => [name, name === column.name ? after : value, binary]);
+  const list = about.columns.map((one) => dialect.quoteName(one.name)).join(", ");
+  const page = await use(tab, (pg) => pg.start(`SELECT ${list} FROM ${nameFor(tab)} WHERE ${keyCondition(dialect, key_)}`, 2)).catch(() => null);
+  if (generation !== tab.generation || !tab.rows[row]) return;
+  const now = page?.rows.length === 1 ? page.rows[0] : before.map((value, i) => (i === edit.column ? after : value));
+  // A new list: a row of the old one may be open in its own tab.
+  tab.rows = tab.rows.with(row, now);
+  await refresh(tab);
+});
+
+async function remove(tab: Tab, about: Structure, key: KeyPart[], values: Value[]): Promise<boolean> {
   const cascades = about.incoming.filter((one) => one.cascades).map((one) => one.table?.name);
   const note = cascades.length ? `${t(`Rows of ${cascades.join(", ")} that refer to it are deleted too.`, `이 행을 참조하는 ${cascades.join(", ")}의 행도 함께 지워져요.`)}\n` : "";
-  const sql = deleteSql(dialectFor(tab), nameFor(tab), key);
+  // SQLite gives the `rowid` of a deleted row to the next one, so the row is also told by its values.
+  const before = about.columns.some((one) => one.implicit)
+    ? about.columns.flatMap((one, i): [string, Value][] => (one.implicit || one.binary || (values[i]?.length ?? 0) > 1_000 ? [] : [[one.name, values[i]]])).slice(0, 20)
+    : [];
+  const sql = deleteSql(dialectFor(tab), nameFor(tab), key, before);
   if (!(await agreed(tab, t(`Delete this row of ${tab.name}?`, `${tab.name}의 행을 삭제할까요?`), sql, t("Delete", "삭제"), true, note))) return false;
   await changeOne(tab, sql);
   await baton.ui.toast(t("Deleted.", "삭제했어요."), { tone: "ok" });
@@ -696,7 +757,7 @@ async function remove(tab: Tab, about: Structure, key: KeyPart[]): Promise<boole
 baton.commands.on("deleteRow", async ({ tab: key, row }) => {
   const tab = tabOf(key);
   const about = editable(tab);
-  await remove(tab, about, rowKey(tab, about, row));
+  await remove(tab, about, rowKey(tab, about, row), tab.rows[row]);
 });
 
 baton.commands.on("deleteRecord", async ({ tab: key }) => {
@@ -704,7 +765,7 @@ baton.commands.on("deleteRecord", async ({ tab: key }) => {
   if (!record.before || record.saving) return;
   record.saving = true;
   try {
-    if (await remove(tab, editable(tab), keyOfRecord(record, record.before))) records.delete(key);
+    if (await remove(tab, editable(tab), keyOfRecord(record, record.before), record.before)) records.delete(key);
   } catch (error) {
     record.error = describe(error);
   } finally {

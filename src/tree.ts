@@ -172,7 +172,11 @@ function connectionRow(connection: Connection): Row {
   const children: Row[] = [];
   if (tree?.error) {
     children.push({ id: `${connection.id}/error`, icon: "circle-alert", title: tree.error, tone: "danger", tooltip: tree.error });
-    children.push({ id: `${connection.id}/password`, icon: "lock", title: t("Change the password…", "비밀번호 바꾸기…"), command: { command: "password", args } });
+    children.push(
+      connection.kind === "sqlite"
+        ? { id: `${connection.id}/file`, icon: "folder-open", title: t("Choose the file again…", "파일 다시 고르기…"), command: { command: "editConnection", args } }
+        : { id: `${connection.id}/password`, icon: "lock", title: t("Change the password…", "비밀번호 바꾸기…"), command: { command: "password", args } },
+    );
     children.push({ id: `${connection.id}/retry`, icon: "refresh-cw", title: t("Try again", "다시 시도"), command: { command: "connect", args } });
   } else if (tree?.data && search) {
     children.push(...foundRows(connection, tree, tree.data));
@@ -216,7 +220,7 @@ function connectionRow(connection: Connection): Row {
     subtitle: tree?.database ?? connection.database,
     detail: tree?.loading ? "…" : connection.readOnly ? t("read-only", "읽기 전용") : undefined,
     tone: tree?.error ? "danger" : tree?.data ? "ok" : "normal",
-    tooltip: `${connection.user}@${connection.host}:${connection.port}${tree?.data ? ` · ${tree.data.version}` : ` · ${dialectOf(connection).label}`}`,
+    tooltip: `${connection.file?.name ?? `${connection.user}@${connection.host}:${connection.port}`}${tree?.data ? ` · ${tree.data.version}` : ` · ${dialectOf(connection).label}`}`,
     // Once connected, a click opens and closes its rows.
     command: tree ? undefined : { command: "connect", args },
     actions: [
@@ -228,7 +232,7 @@ function connectionRow(connection: Connection): Row {
       ...(tree ? [{ label: t("Disconnect", "연결 끊기"), command: "disconnect", args }] : []),
       { label: t("Edit…", "수정…"), command: "editConnection", args },
       { label: t("Duplicate", "복제"), command: "duplicateConnection", args },
-      { label: t("Change the password…", "비밀번호 바꾸기…"), command: "password", args },
+      ...(connection.kind === "sqlite" ? [] : [{ label: t("Change the password…", "비밀번호 바꾸기…"), command: "password", args }]),
       { label: t("Delete…", "삭제…"), command: "deleteConnection", args, danger: true },
     ],
     children: children.length ? children : undefined,
@@ -251,7 +255,7 @@ baton.views.provide("connections", async () => {
     return {
       body: {
         type: "message",
-        text: t("Connect to a PostgreSQL or MySQL database.", "PostgreSQL이나 MySQL 데이터베이스에 연결해 보세요."),
+        text: t("Connect to a PostgreSQL, MySQL or SQLite database.", "PostgreSQL, MySQL, SQLite 데이터베이스에 연결해 보세요."),
         button: { label: t("Add a connection", "연결 추가"), command: "addConnection" },
       },
     };
@@ -352,7 +356,10 @@ baton.commands.on("deleteConnection", async ({ id }) => {
   const connection = need(id);
   const sure = await baton.ui.confirm({
     title: t(`Delete the connection ${connection.name}?`, `${connection.name} 연결을 삭제할까요?`),
-    text: t("Its password is deleted too. The database is not changed.", "비밀번호도 함께 지워요. 데이터베이스는 바뀌지 않아요."),
+    text:
+      connection.kind === "sqlite"
+        ? t("The file itself stays.", "파일은 그대로 남아요.")
+        : t("Its password is deleted too. The database is not changed.", "비밀번호도 함께 지워요. 데이터베이스는 바뀌지 않아요."),
     ok: t("Delete", "삭제"),
     danger: true,
   });

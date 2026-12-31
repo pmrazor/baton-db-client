@@ -11,7 +11,7 @@ export interface Dialect {
   /** Whether a connection has to name a database. */
   needsDatabase: boolean;
   quoteName(name: string): string;
-  /** `binary`: a value of a MySQL binary column, which is shown as `0x…`. */
+  /** `binary`: a value of a column with bytes, which are shown as `0x…`; in SQLite, of any that doesn't say what it holds. */
   quoteValue(value: Value, binary?: boolean): string;
   /** Whether a name can be written without quotes. */
   plainName(name: string): boolean;
@@ -25,6 +25,8 @@ export interface Dialect {
   same(column: string, before: string): string;
   /** Runs before each statement of a read-only connection, or `null` if the whole connection is read-only. */
   beginReadOnly: string | null;
+  /** Runs before reading a table as a whole, where that takes more than one statement. */
+  beginExport: string | null;
 }
 
 const hex = (bytes: Uint8Array): string => Array.from(bytes, (byte) => byte.toString(16).padStart(2, "0")).join("");
@@ -59,6 +61,17 @@ const MYSQL_RESERVED = new Set(
   year_month zerofill`.split(/\s+/),
 );
 
+const SQLITE_RESERVED = new Set(
+  `abort action add after all alter always analyze and as asc attach autoincrement before begin between by cascade case cast check collate
+  column commit conflict constraint create cross current current_date current_time current_timestamp database default deferrable deferred
+  delete desc detach distinct do drop each else end escape except exclude exclusive exists explain fail filter first following for foreign
+  from full generated glob group groups having if ignore immediate in index indexed initially inner insert instead intersect into is isnull
+  join key last left like limit match materialized natural no not nothing notnull null nulls of offset on or order others outer over
+  partition plan pragma preceding primary query raise range recursive references regexp reindex release rename replace restrict returning
+  right rollback row rows savepoint select set table temp temporary then ties to transaction trigger unbounded union unique update using
+  vacuum values view virtual when where window with without`.split(/\s+/),
+);
+
 const postgres: Dialect = {
   kind: "postgres",
   label: "PostgreSQL",
@@ -80,6 +93,7 @@ const postgres: Dialect = {
   // `format` gives a value the way it was sent to us; a cast to text differs for some types.
   same: (column, before) => `format('%s', ${column}) = ${postgres.quoteValue(before)}`,
   beginReadOnly: "BEGIN READ ONLY",
+  beginExport: null,
 };
 
 const mysql: Dialect = {
@@ -108,9 +122,43 @@ const mysql: Dialect = {
   same: (column, before) => `CAST(${column} AS CHAR CHARACTER SET utf8mb4) COLLATE utf8mb4_bin = ${mysql.quoteValue(before)}`,
   // The connection is read-only as a whole: a statement like CREATE would end a read-only transaction and run anyway.
   beginReadOnly: null,
+  beginExport: null,
 };
 
-export const dialects: Record<Kind, Dialect> = { postgres, mysql };
+/** What SQLite reads as a number, the way we show them. */
+const NUMBER = /^-?\d+(\.\d+)?(e[+-]?\d+)?$/i;
+
+const sqlite: Dialect = {
+  kind: "sqlite",
+  label: "SQLite",
+  port: 0,
+  user: "",
+  needsDatabase: false,
+  quoteName: (name) => `"${name.replaceAll('"', '""')}"`,
+  quoteValue(value, binary) {
+    if (value === null) return "NULL";
+    if (binary && /^0x([0-9a-f]{2})*$/i.test(value)) return `X'${value.slice(2)}'`;
+    // A column without a type compares a number and a text with the same digits as different.
+    if (binary && NUMBER.test(value)) return value;
+    // SQL ends at a zero character.
+    if (value.includes("\0")) return `CAST(X'${hex(utf8.encode(value))}' AS TEXT)`;
+    return `'${value.replaceAll("'", "''")}'`;
+  },
+  plainName: (name) => /^[A-Za-z_][A-Za-z0-9_]*$/.test(name) && !SQLITE_RESERVED.has(name.toLowerCase()),
+  foldName: (name) => name,
+  contains: (column, value) => `CAST(${column} AS TEXT) LIKE ${sqlite.quoteValue(`%${value.replace(/[!%_]/g, "!$&")}%`)} ESCAPE '!'`,
+  insertDefaults: (table) => `INSERT INTO ${table} DEFAULT VALUES`,
+  // A number as a number: `1.0` and `1` are written the same here, but not by SQLite. A text byte for byte, whatever its collation.
+  same(column, before) {
+    const text = `CAST(${column} AS TEXT) = ${sqlite.quoteValue(before)} COLLATE BINARY`;
+    return NUMBER.test(before) ? `(${text} OR typeof(${column}) = 'real' AND ${column} = ${before})` : text;
+  },
+  // The file is opened for reading only.
+  beginReadOnly: null,
+  beginExport: "BEGIN",
+};
+
+export const dialects: Record<Kind, Dialect> = { postgres, mysql, sqlite };
 
 /** Connections saved before there was MySQL are PostgreSQL. */
 export const dialectOf = (connection: { kind?: Kind }): Dialect => dialects[connection.kind ?? "postgres"];

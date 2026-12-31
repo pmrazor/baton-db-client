@@ -12,7 +12,7 @@ export interface EditColumn {
   text: boolean;
   /** Only the server gives its values. */
   fixed: boolean;
-  /** MySQL bytes, shown as `0x…`; they can't be typed. */
+  /** Bytes, shown as `0x…`, or in SQLite a column that doesn't say what it holds; they can't be typed. */
   binary?: boolean;
 }
 
@@ -51,11 +51,14 @@ export interface Change {
   after: Value;
 }
 
+const unchanged = (dialect: Dialect, column: string, before: Value): string =>
+  before === null ? `${dialect.quoteName(column)} IS NULL` : dialect.same(dialect.quoteName(column), before);
+
 /** Also checks that the values that are replaced are still those that the user saw. */
 export function updateSql(dialect: Dialect, table: string, changes: Change[], key: KeyPart[]): string {
   const name = dialect.quoteName;
   const sets = changes.map(({ column, after }) => `${name(column)} = ${dialect.quoteValue(after)}`);
-  const same = changes.map(({ column, before }) => (before === null ? `${name(column)} IS NULL` : dialect.same(name(column), before)));
+  const same = changes.map(({ column, before }) => unchanged(dialect, column, before));
   return `UPDATE ${table}\nSET ${sets.join(",\n    ")}\nWHERE ${[keyCondition(dialect, key), ...same].join("\n  AND ")}`;
 }
 
@@ -64,4 +67,6 @@ export function insertSql(dialect: Dialect, table: string, values: [string, Valu
   return `INSERT INTO ${table} (${values.map(([name]) => dialect.quoteName(name)).join(", ")})\nVALUES (${values.map(([, value]) => dialect.quoteValue(value)).join(", ")})`;
 }
 
-export const deleteSql = (dialect: Dialect, table: string, key: KeyPart[]): string => `DELETE FROM ${table}\nWHERE ${keyCondition(dialect, key)}`;
+/** `before`: values that have to be the same still, where the key alone could be another row's by now. */
+export const deleteSql = (dialect: Dialect, table: string, key: KeyPart[], before: [string, Value][] = []): string =>
+  `DELETE FROM ${table}\nWHERE ${[keyCondition(dialect, key), ...before.map(([name, value]) => unchanged(dialect, name, value))].join("\n  AND ")}`;

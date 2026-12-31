@@ -1,13 +1,48 @@
 // Stands in for Baton: runs the extension in Baton's own helper process and answers its requests.
-// Checks nothing of permissions; TLS is Node's here, not Baton's. Hosts that end with `.test` are this computer too, but the
+// Checks nothing of permissions; TLS and SQLite are Node's here, not Baton's, and SQLite can't be stopped. Hosts that end with `.test` are this computer too, but the
 // extension takes them for others.
 
 import { type ChildProcess, spawn } from "node:child_process";
+import assert from "node:assert/strict";
 import net from "node:net";
 import readline from "node:readline";
+import fs from "node:fs";
+import { DatabaseSync } from "node:sqlite";
 import tls from "node:tls";
 
 type Json = any;
+
+/** One statement of SQLite, answered like Baton does: numbers beyond 2^53, infinities and bytes have shapes of their own. */
+function query(db: DatabaseSync, sql: string, limit: number): Json {
+  const statement = db.prepare(sql);
+  statement.setReadBigInts(true);
+  statement.setReturnArrays(true);
+  const columns = statement.columns().map(({ name, type }) => ({ name, type }));
+  const encode = (value: Json): Json => {
+    if (typeof value === "bigint") return value >= -(2n ** 53n) + 1n && value < 2n ** 53n ? Number(value) : { i: String(value) };
+    if (value === Infinity || value === -Infinity) return { f: value > 0 ? "inf" : "-inf" };
+    return value instanceof Uint8Array ? { b: Buffer.from(value).toString("base64") } : value;
+  };
+  const before = db.prepare("SELECT total_changes() AS n").get()!.n;
+  const changes = (): Json => (db.prepare("SELECT total_changes() AS n").get()!.n === before ? 0 : db.prepare("SELECT changes() AS n").get()!.n);
+  if (!columns.length) {
+    statement.run();
+    return { columns, rows: [], more: false, changes: changes(), lastInsertRowid: 0 };
+  }
+  const rows: Json[] = [];
+  let more = false;
+  let bytes = 256;
+  const reads = /^\s*(select|with|values|pragma)/i.test(sql);
+  for (const found of statement.iterate() as Iterable<Json>) {
+    const row = (found as Json[]).map(encode);
+    bytes += JSON.stringify(row).length;
+    if (rows.length >= limit || bytes > 4 * 1024 * 1024) {
+      more = true;
+      if (reads) break;
+    } else rows.push(row);
+  }
+  return { columns, rows, more, changes: changes(), lastInsertRowid: 0 };
+}
 
 export class Baton {
   readonly storage = new Map<string, Json>();
@@ -17,9 +52,12 @@ export class Baton {
   readonly toasts: string[] = [];
   readonly logs: string[] = [];
   readonly refreshed: string[] = [];
-  /** Files of the folder that the extension wrote, and those it opened in the editor. */
-  readonly files = new Map<string, string>();
-  readonly edited: string[] = [];
+  /** Files that the user saved, by the name that was suggested. */
+  readonly saved = new Map<string, string>();
+  /** The path of the SQLite file that the user picks next, or `null` to cancel. */
+  picks: string | null = null;
+  /** Whether the user saves files; `false` cancels. */
+  saves = true;
   readonly settings: Json = { pageSize: 500, confirm: true };
   stopped: string | null = null;
   /** What the user answers next. */
@@ -29,6 +67,8 @@ export class Baton {
 
   private readonly child: ChildProcess;
   private readonly calls = new Map<number, (result: Json) => void>();
+  private readonly databases = new Map<number, DatabaseSync>();
+  private readonly saving = new Map<number, { name: string; parts: Buffer[] }>();
   private readonly sockets = new Map<number, { socket: net.Socket; chunks: AsyncIterator<Buffer>; host: string }>();
   private id = 0;
 
@@ -65,11 +105,25 @@ export class Baton {
   }
 
   command(command: string, args: Json = null, values: Json = {}, selections: Json = {}): Promise<Json> {
-    return this.call({ kind: "command", command, args, values, selections });
+    return this.call({ kind: "command", command, args, values, selections, edit: null });
+  }
+
+  /** The user changes a cell of a table in `view`. */
+  edit(page: Json, row: number, column: number, value: string | null): Promise<Json> {
+    const table = page.body.second;
+    const { command, args } = table.edit;
+    assert.ok(table.columns[column].editable && (value !== null || table.columns[column].nullable), "the cell can be edited");
+    return this.call({ kind: "command", command, args: args ?? null, values: {}, selections: {}, edit: { row: table.rows[row].id, column, value, old: table.rows[row].cells[column] } });
   }
 
   complete(key: string, params: Json, text: string): Promise<Json> {
     return this.call({ kind: "complete", completer: "sql", code: { view: "query", key, params, id: "sql", text, offset: text.length } });
+  }
+
+  /** The user changes settings. */
+  set(values: Json): void {
+    Object.assign(this.settings, values);
+    this.send({ type: "event", ext: "db", name: "settings.changed", data: this.settings });
   }
 
   closeTab(view: string, key: string): void {
@@ -125,12 +179,48 @@ export class Baton {
       case "views.open":
         this.opened.push(params);
         return null;
-      case "files.write":
-        this.files.set(params.path, params.text);
+      case "files.saveAs":
+        this.asked.push({ method, ...params });
+        if (!this.saves) return null;
+        this.saving.set(params.id, { name: params.name, parts: [] });
+        return { name: params.name };
+      case "files.saveWrite":
+        this.saving.get(params.id)!.parts.push(Buffer.from(params.base64, "base64"));
         return null;
-      case "editor.open":
-        if (!this.files.has(params.path)) throw new Error("no such file");
-        this.edited.push(params.path);
+      case "files.saveClose": {
+        const { name, parts } = this.saving.get(params.id)!;
+        this.saving.delete(params.id);
+        this.saved.set(name, Buffer.concat(parts).toString("utf8"));
+        return null;
+      }
+      case "files.saveAbort":
+        this.saving.delete(params.id);
+        return null;
+      // These two come from Baton's real bridge, which does the rest itself.
+      case "ask.open":
+        this.asked.push({ method: "sqlite.pick", ...params });
+        return this.picks;
+      case "ask.save":
+        this.asked.push({ method: "files.saveAs", ...params });
+        return this.saves ? `${process.env.SAVE_DIR}/${params.name}` : null;
+      case "sqlite.pick":
+        this.asked.push({ method, ...params });
+        return this.picks === null ? null : { id: this.picks, name: this.picks.split("/").at(-1) };
+      case "sqlite.open": {
+        if (!fs.existsSync(params.file) && !this.asked.some((one) => one.create)) throw new Error("unable to open database file");
+        this.databases.set(params.id, new DatabaseSync(params.file, { readOnly: !params.write, timeout: 5_000 }));
+        return null;
+      }
+      case "sqlite.exec":
+        this.databases.get(params.id)!.exec(params.sql);
+        return null;
+      case "sqlite.query":
+        return query(this.databases.get(params.id)!, params.sql, params.limit ?? 1_000);
+      case "sqlite.cancel":
+        return null;
+      case "sqlite.close":
+        this.databases.get(params.id)?.close();
+        this.databases.delete(params.id);
         return null;
       case "views.refresh":
         this.refreshed.push(params.view);

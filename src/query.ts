@@ -199,7 +199,7 @@ function describe(error: unknown, statement: Statement, { sql, stopping }: Tab):
   if (!(error instanceof DbError)) return errorText(error);
   // The server uses this code for its own time limits too, and then says so.
   if (error.canceled && stopping) return t("Stopped.", "멈췄어요.");
-  const lines = [`${error.severity} ${error.code}: ${error.message}`];
+  const lines = [`${[error.severity, error.code].filter(Boolean).join(" ")}: ${error.message}`];
   if (error.position) {
     // Positions count characters, and JavaScript counts some of them as two.
     const before = [...statement.text].slice(0, error.position - 1).join("").length;
@@ -329,7 +329,7 @@ async function confirmed(statements: Statement[], connection: Connection): Promi
   });
 }
 
-/** What to run of the SQL: what is selected, or else the statement at the cursor. All without a cursor, as in Baton 0.3.6. */
+/** What to run of the SQL: what is selected, or else the statement at the cursor. All without a cursor. */
 function chosen(sql: string, at: CodeSelection | undefined, kind: Kind): Statement[] {
   if (!at) return splitSql(sql, kind);
   if (at.start < at.end) return splitSql(sql.slice(at.start, at.end), kind).map((one) => ({ ...one, start: one.start + at.start }));
@@ -361,8 +361,7 @@ async function run(tab: Tab, sql: unknown, at?: CodeSelection): Promise<void> {
 
 baton.commands.on("run", ({ tab, all }, { values, selections }) => run(tabOf(tab), values.sql, all ? undefined : selections?.sql));
 
-// Baton has these since 0.3.7.
-baton.views.complete?.("sql", async ({ key, params, text, offset }) => {
+baton.views.complete("sql", async ({ key, params, text, offset }) => {
   await ready;
   const { connection, database } = tabs.get(key) ?? (params as Params);
   return complete(text, offset, databaseOf(connection, database), dialectOf(connectionOf(connection) ?? {}).kind);
@@ -437,7 +436,7 @@ baton.commands.on("exportResult", async ({ tab: key }) => {
     read: async (take) => {
       // Parts, so that formatting a long result doesn't take all of one turn.
       for (let at = 0; at < rows.length || at === 0; at += 2_000) {
-        if (!take(fields, rows.slice(at, at + 2_000), result.shortened)) return;
+        if (!(await take(fields, rows.slice(at, at + 2_000), result.shortened))) return;
         await new Promise((resolve) => setTimeout(() => resolve(null)));
       }
     },

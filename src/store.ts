@@ -21,6 +21,15 @@ export interface Connection {
   ca: string;
   servername: string;
   readOnly: boolean;
+  /** SQLite: what the user picked. Baton gives only an id of it, never its path. The rest of the address is empty then. */
+  file?: PickedFile;
+}
+
+export interface PickedFile {
+  id: string;
+  name: string;
+  /** The user picked it to be changed too. */
+  write: boolean;
 }
 
 export interface SavedQuery {

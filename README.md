@@ -1,6 +1,6 @@
 # DB Client for Baton
 
-Connects to PostgreSQL and MySQL (and MariaDB) from [Baton](https://github.com/Baton-IDE/Baton): browse and edit tables, run SQL with completions, export rows, and keep queries.
+Connects to PostgreSQL, MySQL (and MariaDB) and SQLite from [Baton](https://github.com/Baton-IDE/Baton): browse and edit tables, run SQL with completions, export rows, and keep queries.
 
 ## Developing
 
@@ -34,11 +34,12 @@ archive from dev.mysql.com, which needs no installing. Without `MYSQL_BIN`, the 
 | `src/driver.ts` | What the views use of a connection, whatever the database |
 | `src/pg.ts`, `src/auth.ts` | The PostgreSQL protocol and logging in. They know nothing of the views. |
 | `src/mysql.ts`, `src/mysql-auth.ts` | The same for MySQL and MariaDB |
+| `src/sqlite.ts` | SQLite files, which Baton itself opens (`baton.sqlite`) |
 | `src/dialect.ts` | How SQL is written for each: quotes, literals and the statements that differ |
 | `src/sessions.ts` | One connection for each query tab, idle ones closed |
 | `src/sql.ts` | Splits SQL into statements and finds risky ones |
 | `src/complete.ts` | What could be typed next |
-| `src/schema.ts`, `src/mysql-schema.ts`, `src/tree.ts` | The side bar |
+| `src/schema.ts`, `src/mysql-schema.ts`, `src/sqlite-schema.ts`, `src/tree.ts` | The side bar |
 | `src/edit.ts`, `src/structure.ts` | SQL that changes rows; all about one table |
 | `src/formats.ts` | Rows as CSV, TSV, JSON, INSERT statements or Markdown |
 | `src/form.ts`, `src/query.ts`, `src/table.ts`, `src/row.ts`, `src/export.ts` | The tabs |

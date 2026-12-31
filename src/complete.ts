@@ -19,7 +19,10 @@ const KEYWORDS: Record<Kind, string[]> = {
   postgres: words(`${COMMON_KEYWORDS} FULL_JOIN ILIKE NULLS_LAST NULLS_FIRST RETURNING ON_CONFLICT DO_NOTHING DO_UPDATE_SET FILTER`),
   mysql: words(`${COMMON_KEYWORDS} ON_DUPLICATE_KEY_UPDATE REPLACE_INTO INSERT_IGNORE SHOW_TABLES SHOW_DATABASES SHOW_CREATE_TABLE DESCRIBE USE
     AUTO_INCREMENT START_TRANSACTION STRAIGHT_JOIN REGEXP`),
+  sqlite: words(`${COMMON_KEYWORDS} FULL_JOIN GLOB NULLS_LAST NULLS_FIRST RETURNING ON_CONFLICT DO_NOTHING DO_UPDATE_SET REPLACE_INTO INSERT_OR_IGNORE
+    INSERT_OR_REPLACE EXPLAIN_QUERY_PLAN PRAGMA VACUUM AUTOINCREMENT WITHOUT_ROWID STRICT COLLATE_NOCASE FILTER`),
 };
+KEYWORDS.sqlite = KEYWORDS.sqlite.filter((one) => !["LATERAL", "TRUNCATE", "EXPLAIN_ANALYZE", "INTERVAL", "FOR_UPDATE"].includes(one));
 for (const list of Object.values(KEYWORDS)) list.forEach((word, i) => (list[i] = word.replaceAll("_", " ")));
 
 const FUNCTIONS: Record<Kind, string[]> = {
@@ -33,6 +36,11 @@ const FUNCTIONS: Record<Kind, string[]> = {
     datediff timestampdiff extract year month day lower upper length char_length trim substring substring_index replace concat
     concat_ws group_concat json_extract json_unquote json_object json_array json_arrayagg json_objectagg json_contains row_number rank
     dense_rank lag lead first_value last_value round ceil floor abs rand uuid last_insert_id found_rows cast convert regexp_replace`),
+  sqlite: words(`
+    count sum total avg min max coalesce nullif ifnull iif date time datetime julianday unixepoch strftime timediff lower upper length
+    trim ltrim rtrim substr instr replace printf format concat concat_ws group_concat string_agg json json_extract json_object json_array
+    json_group_array json_group_object json_each json_tree row_number rank dense_rank lag lead first_value last_value round ceil floor
+    abs random typeof hex unhex quote cast last_insert_rowid changes`),
 };
 
 /** Words that can't be the alias of a table before them. */
@@ -46,10 +54,13 @@ let dialect: Dialect = dialects.postgres;
 
 const nameToInsert = (name: string): string => (dialect.plainName(name) ? name : dialect.quoteName(name));
 
+/** What ends a name or a string that starts with `quote`. */
+const closing = (quote: string): string => (quote === "[" ? "]" : quote);
+
 /** The name as the server understands it. */
 function nameOf(token: Token): string {
   if (token.kind !== "name") return dialect.foldName(token.text);
-  const quote = token.text[0];
+  const quote = closing(token.text[0]);
   return token.text.slice(1, token.text.endsWith(quote) && token.text.length > 1 ? -1 : undefined).replaceAll(quote + quote, quote);
 }
 
@@ -64,7 +75,7 @@ interface Used {
 }
 
 function findRelation(database: Database, schema: string | null, name: string): Relation | null {
-  // Without a schema, `public` or MySQL's current database first; the search path isn't known.
+  // Without a schema, `public`, MySQL's current database or SQLite's `main` first; the search path isn't known.
   const schemas = schema === null ? [...database.schemas].sort((a, b) => Number(b.name === database.home) - Number(a.name === database.home)) : database.schemas.filter((one) => one.name === schema);
   for (const one of schemas) {
     const found = one.relations.find((relation) => relation.name === name);
@@ -145,7 +156,7 @@ export function complete(sql: string, offset: number, database: Database = { ver
   // In a string, a name in quotes or a comment; those that aren't closed go on to the end.
   for (const token of tokens(sql, kind)) {
     if (token.start >= offset) break;
-    const quote = token.kind === "name" || kind === "mysql" ? token.text[0] : token.text[0] === "$" ? "$" : "'";
+    const quote = token.kind === "name" || kind !== "postgres" ? closing(token.text[0]) : token.text[0] === "$" ? "$" : "'";
     // A line comment goes on to the end of the line, so right behind it is still in it.
     const closed = token.text.startsWith("/*") ? token.text.length > 3 && token.text.endsWith("*/") : token.kind !== "comment" && token.text.length > 1 && token.text.at(-1) === quote;
     if (token.kind !== "word" && token.kind !== "mark" && (offset < token.end || (offset === token.end && !closed))) return null;

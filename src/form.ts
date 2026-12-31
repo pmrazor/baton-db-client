@@ -61,6 +61,43 @@ baton.views.provide("connection", async ({ key }) => {
   const args = { id: key };
   const dialect = dialectOf(draft);
   const mysql = dialect.kind === "mysql";
+  const kinds: Field = {
+    type: "select",
+    id: "kind",
+    label: t("Database", "데이터베이스 종류"),
+    value: dialect.kind,
+    options: [
+      { value: "postgres", label: "PostgreSQL" },
+      { value: "mysql", label: "MySQL · MariaDB" },
+      { value: "sqlite", label: "SQLite" },
+    ],
+    change: { command: "connectionKind", args },
+  };
+  if (dialect.kind === "sqlite") {
+    return {
+      title: connectionOf(key)?.name ?? t("New connection", "새 연결"),
+      version,
+      banner: testing ? { text: t("Opening…", "여는 중…") } : banner,
+      body: {
+        type: "form",
+        fields: [
+          kinds,
+          { type: "text", id: "name", label: t("Name", "이름"), value: draft.name, placeholder: draft.file?.name ?? t("My database", "내 데이터베이스") },
+          { type: "check", id: "readOnly", label: t("Read-only: the file is never changed", "읽기 전용: 파일을 절대 바꾸지 않아요"), value: draft.readOnly },
+          draft.file
+            ? { type: "note", text: t(`File: ${draft.file.name}`, `파일: ${draft.file.name}`) }
+            : { type: "note", text: t("Choose a SQLite file (.db, .sqlite, …) or make a new one.", "SQLite 파일(.db, .sqlite 등)을 고르거나 새로 만드세요."), tone: "muted" },
+        ],
+        buttons: [
+          { label: t("Save", "저장"), command: "saveConnection", args, primary: draft.file !== undefined },
+          { label: t("Choose a file…", "파일 고르기…"), command: "pickFile", args, primary: draft.file === undefined },
+          { label: t("New file…", "새 파일 만들기…"), command: "pickFile", args: { id: key, create: true } },
+          { label: t("Test", "연결 테스트"), command: "testConnection", args },
+        ],
+        submit: { command: "saveConnection", args },
+      },
+    };
+  }
   return {
     title: connectionOf(key)?.name ?? t("New connection", "새 연결"),
     version,
@@ -68,17 +105,7 @@ baton.views.provide("connection", async ({ key }) => {
     body: {
       type: "form",
       fields: [
-        {
-          type: "select",
-          id: "kind",
-          label: t("Database", "데이터베이스 종류"),
-          value: dialect.kind,
-          options: [
-            { value: "postgres", label: "PostgreSQL" },
-            { value: "mysql", label: "MySQL · MariaDB" },
-          ],
-          change: { command: "connectionKind", args },
-        },
+        kinds,
         {
           type: "text",
           id: "url",
@@ -134,6 +161,13 @@ baton.views.provide("connection", async ({ key }) => {
   };
 });
 
+const kindOf = (value: unknown): Kind => (value === "mysql" || value === "sqlite" ? value : "postgres");
+
+function readName(draft: Connection, values: Record<string, any>): void {
+  if (typeof values.name === "string") draft.name = values.name.trim();
+  if (typeof values.readOnly === "boolean") draft.readOnly = values.readOnly;
+}
+
 /** Reads `postgresql://user:password@host:port/database?sslmode=…` or `mysql://…` into the draft; gives the password. */
 function readUrl(draft: Connection, text: string): string | null {
   const scheme = /^(postgres(?:ql)?|mysql|mariadb):\/\//i.exec(text.trim())?.[1].toLowerCase();
@@ -158,12 +192,24 @@ function readUrl(draft: Connection, text: string): string | null {
 /** Takes over what was typed. A password in the address is saved at once and not shown again. */
 async function read(form: Form, values: Record<string, any>): Promise<void> {
   const draft = form.draft;
+  if (kindOf(values.kind ?? draft.kind) === "sqlite") {
+    readName(draft, values);
+    if (!draft.file) throw new Error(t("Choose a file first.", "파일을 먼저 골라 주세요."));
+    if (!draft.readOnly && !draft.file.write) {
+      throw new Error(t("This file was only opened for reading. Choose it again to change it, or turn on read-only.", "읽기만 허용한 파일이에요. 수정하려면 파일을 다시 고르거나 읽기 전용을 켜 주세요."));
+    }
+    Object.assign(draft, { kind: "sqlite", host: "", port: 0, user: "", tls: "auto", ca: "", servername: "", database: draft.file.name });
+    draft.name ||= draft.file.name;
+    form.version += 1;
+    return;
+  }
   const before = draft.host;
   if (typeof values.host === "string") {
     draft.name = values.name.trim();
     draft.host = values.host.trim();
     draft.user = values.user.trim();
-    draft.kind = values.kind === "mysql" ? "mysql" : "postgres";
+    draft.kind = kindOf(values.kind);
+    draft.file = undefined;
     draft.database = values.database.trim() || (dialectOf(draft).needsDatabase ? draft.user : "");
     draft.readOnly = values.readOnly;
     draft.tls = values.tls;
@@ -236,17 +282,33 @@ baton.commands.on("testConnection", ({ id }, { values }) =>
   }),
 );
 
+baton.commands.on("pickFile", ({ id, create = false }, { values }) =>
+  inForm(id, async (form) => {
+    const { draft } = form;
+    readName(draft, values);
+    // A new file has to be written at least once.
+    const write = create || !draft.readOnly;
+    const file = await baton.sqlite.pick({ write, create });
+    form.version += 1;
+    if (!file) return;
+    // The name follows the file until the user gives one.
+    if (!draft.name || draft.name === draft.file?.name) draft.name = file.name;
+    draft.file = { ...file, write };
+    draft.database = file.name;
+  }),
+);
+
 /** Another kind of database: its port and user, unless they were typed. */
 baton.commands.on("connectionKind", async ({ id }, { values }) => {
   const form = formOf(id);
-  const kind: Kind = values.kind === "mysql" ? "mysql" : "postgres";
+  const kind = kindOf(values.kind);
   const [before, after] = [dialectOf(form.draft), dialects[kind]];
   if (before === after) return;
   const typed = { ...form.draft, ...values, port: Number(values.port) };
   form.draft = {
     ...form.draft,
     name: values.name ?? form.draft.name,
-    host: values.host ?? form.draft.host,
+    host: values.host ?? (form.draft.host || "localhost"),
     tls: values.tls ?? form.draft.tls,
     ca: values.ca ?? form.draft.ca,
     servername: values.servername ?? form.draft.servername,
@@ -254,7 +316,8 @@ baton.commands.on("connectionKind", async ({ id }, { values }) => {
     kind,
     port: typed.port === before.port || !Number.isInteger(typed.port) ? after.port : typed.port,
     user: typed.user === before.user ? after.user : typed.user,
-    database: typed.database === before.user || typed.database === "postgres" ? (after.needsDatabase ? after.user : "") : typed.database,
+    // A SQLite file isn't a database elsewhere.
+    database: typed.database === before.user || typed.database === "postgres" || before.kind === "sqlite" ? (after.needsDatabase ? after.user : "") : typed.database,
   };
   form.version += 1;
   await baton.views.refresh("connection", id);

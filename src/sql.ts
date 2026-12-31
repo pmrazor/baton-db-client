@@ -1,4 +1,4 @@
-// Splits SQL into statements the way psql and mysql do, and tells what a statement may do.
+// Splits SQL into statements the way psql, mysql and sqlite3 do, and tells what a statement may do.
 
 import type { Kind } from "./driver.ts";
 
@@ -20,6 +20,9 @@ const ESCAPE_STRING = /'[^'\\]*(?:(?:\\[^]|'')[^'\\]*)*'?/y;
  */
 const MYSQL_TOKEN =
   /(?:#|--(?=[\s]|$))[^\n]*|\/\*|'[^'\\]*(?:(?:\\[^]|'')[^'\\]*)*'?|"[^"\\]*(?:(?:\\[^]|"")[^"\\]*)*"?|`[^`]*(?:``[^`]*)*`?|[A-Za-z_$\u0080-\uffff][\w$\u0080-\uffff]*|\d[\w.]*|\s+|[^]/y;
+/** SQLite: `''` is all that escapes, and names can also be in backticks or square brackets. */
+const SQLITE_TOKEN =
+  /--[^\n]*|\/\*|'[^']*(?:''[^']*)*'?|"[^"]*(?:""[^"]*)*"?|`[^`]*(?:``[^`]*)*`?|\[[^\]]*\]?|[A-Za-z_\u0080-\uffff][\w$\u0080-\uffff]*|\d[\w.]*|\s+|[^]/y;
 const COMMENT_EDGE = /\/\*|\*\//g;
 
 /** The end of the block comment that starts at `at`; they nest in PostgreSQL. */
@@ -45,6 +48,10 @@ export interface Token {
 export function* tokens(sql: string, kind: Kind = "postgres", at = 0): Generator<Token> {
   if (kind === "mysql") {
     yield* mysqlTokens(sql, at);
+    return;
+  }
+  if (kind === "sqlite") {
+    yield* sqliteTokens(sql, at);
     return;
   }
   while (at < sql.length) {
@@ -97,6 +104,26 @@ function* mysqlTokens(sql: string, at: number): Generator<Token> {
   }
 }
 
+function* sqliteTokens(sql: string, at: number): Generator<Token> {
+  while (at < sql.length) {
+    SQLITE_TOKEN.lastIndex = at;
+    const text = SQLITE_TOKEN.exec(sql)![0];
+    const start = at;
+    at += text.length;
+    if (/^\s/.test(text)) continue;
+    let kind: Token["kind"] = "mark";
+    if (text.startsWith("--")) kind = "comment";
+    else if (text === "/*") {
+      kind = "comment";
+      const end = sql.indexOf("*/", at);
+      at = end < 0 ? sql.length : end + 2;
+    } else if (text[0] === "'") kind = "string";
+    else if (/^["`[]/.test(text)) kind = "name";
+    else if (/^[A-Za-z_\u0080-\uffff]/.test(text)) kind = "word";
+    yield { kind, text: sql.slice(start, at), start, end: at };
+  }
+}
+
 export function splitSql(sql: string, kind: Kind = "postgres"): Statement[] {
   if (kind === "mysql") return splitMysql(sql);
   const found: Statement[] = [];
@@ -104,7 +131,8 @@ export function splitSql(sql: string, kind: Kind = "postgres"): Statement[] {
   let end = 0;
   let words: string[] = [];
   let parens = 0;
-  // Inside `BEGIN ATOMIC ... END` of a function, a `;` doesn't end the statement.
+  // Inside `BEGIN ATOMIC ... END` of a function, or `BEGIN ... END` of SQLite's triggers, a `;` doesn't end the statement.
+  const bodies = kind === "sqlite" ? ["TRIGGER"] : ["FUNCTION", "PROCEDURE"];
   let blocks = 0;
 
   const finish = () => {
@@ -115,7 +143,7 @@ export function splitSql(sql: string, kind: Kind = "postgres"): Statement[] {
     blocks = 0;
   };
 
-  for (const token of tokens(sql)) {
+  for (const token of tokens(sql, kind)) {
     if (token.kind === "comment") continue;
     if (token.text === ";" && parens === 0 && blocks === 0) {
       finish();
@@ -128,7 +156,7 @@ export function splitSql(sql: string, kind: Kind = "postgres"): Statement[] {
     else if (token.kind === "word") {
       const word = token.text.toUpperCase();
       words.push(word);
-      if (words[0] === "CREATE" && words.slice(1, 5).some((one) => one === "FUNCTION" || one === "PROCEDURE")) {
+      if (words[0] === "CREATE" && words.slice(1, 5).some((one) => bodies.includes(one))) {
         if (word === "BEGIN" || (word === "CASE" && blocks > 0)) blocks += 1;
         else if (word === "END" && blocks > 0) blocks -= 1;
       }
@@ -288,4 +316,12 @@ export function tableOf(sql: string, kind: Kind = "postgres"): string | null {
   const next = list[end];
   if (next && next.text !== ";" && !AFTER_TABLE.has(word(end))) return null;
   return list.slice(at, end).map((one) => one.text).join("");
+}
+
+/** What PostgreSQL would say it did, such as `UPDATE 2` or `CREATE TABLE`. */
+export function tagOf(sql: string, affected: number | null): string {
+  const words = sql.replace(/^(\s|\/\*[^]*?\*\/|(#|-- )[^\n]*)+/, "").split(/[^A-Za-z]+/, 2).map((word) => word.toUpperCase());
+  if (["INSERT", "UPDATE", "DELETE", "REPLACE"].includes(words[0])) return `${words[0]} ${affected ?? 0}`;
+  if (["CREATE", "DROP", "ALTER", "TRUNCATE", "RENAME"].includes(words[0]) && words[1]) return `${words[0]} ${words[1]}`;
+  return words[0] || "OK";
 }
